@@ -81,6 +81,7 @@ check "tools.allow reaches the workflow" grep -q 'Bash(npm test:\*)' "${WF}/agen
 check "and the command's frontmatter" grep -q '^allowed-tools: .*Bash(npm test:\*)' "${TMP}/r/.claude/commands/agent-implement.md"
 check "api-key auth" grep -q 'anthropic_api_key: \${{ secrets.ANTHROPIC_API_KEY }}' "${WF}/agent-coder.yml"
 check "no oauth token left" bash -c "! grep -rq CLAUDE_CODE_OAUTH_TOKEN '${WF}'"
+check "the review's save step checks against the api key" grep -qx '          HELD_CLAUDE: \${{ secrets.ANTHROPIC_API_KEY }}' "${WF}/claude-code-review.yml"
 check "the CI workflow name is quoted in the triggers" grep -qx '    workflows: \["Build and test", Claude Code Review\]' "${WF}/agent-fixup.yml"
 fresh
 "${R}" "${TMP}/r" >/dev/null

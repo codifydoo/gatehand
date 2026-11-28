@@ -78,6 +78,10 @@ cat >"${TMP}/realbin/gh" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$@" >"${TMP}/gh_argv"
 env | sort >"${TMP}/gh_env"
+if [[ -e "${TMP}/gh_fail" ]]; then
+  echo "GraphQL: Could not resolve to a PullRequest; unknown field EchoedByGh: \$*" >&2
+  exit 1
+fi
 STUB
 rgh pr view 7 --json title,body,files
 if [[ "${rc}" -eq 0 && "$(head -2 "${TMP}/gh_argv" | tr '\n' ' ')" == "pr view " ]]; then
@@ -140,6 +144,56 @@ refused "a value that is a flag" pr list --state --jq
 refused "a flag that wants a value, with none" pr list --state
 refused "a positional for pr list" pr list evil
 refused "a value on a flag that takes none" pr view 7 --comments=yes
+
+# #1364: gh repeats a value it rejects, and the calling shell may have expanded a secret into it.
+# The enum flags take only gh's own words, per verb.
+for ok in "pr list --state merged" "pr list -s all" "search prs fix --state closed --sort updated --order asc" \
+  "search issues bug --match title,body --sort reactions-+1" "search code foo --match path" \
+  "search commits fix --sort author-date --order desc" "pr list --search 0123456789abcdef0123456789abcdef01234567 --state merged"; do
+  # shellcheck disable=SC2086
+  rgh ${ok}
+  [[ "${rc}" -eq 0 && -s "${TMP}/gh_argv" ]] && t_pass "wrapper: '${ok}' goes through" || t_fail "wrapper: '${ok}' was refused: $(cat "${TMP}/gh_err")"
+done
+refused "a --state word gh does not have" pr list --state sk-ant-oat01-AbCdEf
+refused "a -s word gh does not have" pr list -s 'ghs0123456789'
+refused "a --state=word gh does not have" search prs x '--state=merged'
+refused "a --sort word gh does not have" search prs x --sort sk-ant-oat01-AbCdEf
+refused "a --order word gh does not have" search issues x --order 'up'
+refused "a --match word gh does not have" search issues x --match title,secret
+refused "a --match word of another verb" search code x --match title
+refused "--sort on search code" search code x --sort updated
+refused "--state on search commits" search commits x --state open
+# Free text: a credential is one long run of base64url characters; 64 is the most a run may hold.
+run64="$(printf 'a%.0s' {1..64})"
+rgh pr list --search "head:${run64}"
+[[ "${rc}" -eq 0 && -s "${TMP}/gh_argv" ]] && t_pass "wrapper: a 64-character run in free text goes through" || t_fail "wrapper: a 64-character run was refused"
+refused "a 65-character run in free text" pr list --search "x ${run64}b"
+refused "free text over 256 characters" search prs "$(printf 'ab %.0s' {1..90})"
+# An arbitrary 100-character base64url string, in every place an argument can go on every verb,
+# is refused before gh runs. One with no `_` (the charset check alone would refuse `_`) and one with.
+b64a="$(printf 'aB3dEf9-%.0s' {1..12})aBcd"
+b64b="$(printf 'Zz_9-yX0%.0s' {1..12})Q_r1"
+[[ ${#b64a} -eq 100 && ${#b64b} -eq 100 ]] || t_fail "the 100-character strings are not 100 characters"
+for b in "${b64a}" "${b64b}"; do
+  for args in "pr view B" "pr view 7 --json B" "pr view 7 --json=B" "issue view B" "issue view 7 --json B" "pr diff B" \
+    "pr list --state B" "pr list -s B" "pr list --limit B" "pr list -L B" "pr list --json B" "pr list --search B" "pr list -S B" \
+    "pr list --base B" "pr list -B B" "pr list --label B" "pr list -l B" "pr list --author B" "pr list -A B" "pr list --search=B" \
+    "search prs B" "search prs x --state B" "search prs x --match B" "search prs x --sort B" "search prs x --order B" \
+    "search prs x --json B" "search prs x --limit B" "search issues B" "search issues x --sort=B" "search code B" \
+    "search code x --match B" "search commits B" "search commits x --sort B" "search commits x --order B"; do
+    read -ra words <<<"${args}"
+    words=("${words[@]/#B/${b}}")
+    words=("${words[@]/%=B/=${b}}")
+    refused "a 100-character base64url string in '${args}'" "${words[@]}"
+  done
+done
+# gh's own error text stays inside review-gh: it repeats the argument it rejected.
+: >"${TMP}/gh_fail"
+rgh pr view 7 --json title
+[[ "${rc}" -ne 0 ]] && ! grep -qF 'title' "${TMP}/gh_err" && ! grep -qF 'EchoedByGh' "${TMP}/gh_err" \
+  && t_pass "wrapper: a gh failure is reported without gh's words" || t_fail "wrapper: gh's error reached the caller: rc=${rc} $(cat "${TMP}/gh_err")"
+grep -q 'not found (exit 1)' "${TMP}/gh_err" && t_pass "wrapper: a not-found failure says so" || t_fail "wrapper: the failure reason was $(cat "${TMP}/gh_err")"
+rm -f "${TMP}/gh_fail"
 
 # --- the post ----------------------------------------------------------------------------------------
 # The stub curl: logs "METHOD URL TOKEN-KIND" per call, keeps argv and the -K config, keeps the
@@ -275,6 +329,95 @@ run_post "${REVIEW}" GET_FAIL=1
 run_post '' CLAUDE_RAN=false EVENT=workflow_dispatch
 [[ "${rc}" -eq 0 && ! -s "${TMP}/log" ]] && t_pass "note 3: a dispatch posts no note" || t_fail "note 3: calls $(calls)"
 
+# --- the save step (#1364) ---------------------------------------------------------------------------
+# The artifact is readable by anyone who can read the repository's runs, so a final message that
+# carries a secret the job held is never kept, in any spelling a model can make without running code.
+extract_run_block "${WORKFLOW}" save >"${TMP}/save.sh"
+[[ -s "${TMP}/save.sh" ]] || t_fail "could not extract the save step's run block"
+OAUTH='sk-ant-oat01-Q7vR2mXk9LpT4wZs8NcYb3HdJf6GaUe1Io5Kq0Vx-AbCdEfGh_IjKlMn'
+GHTOK='ghs_R4nd0mJobT0kenF0rTheSaveTest0123'
+run_save() { # <final message> [VAR=value…]; sets rc, out, kept
+  rm -rf "${TMP}/save-runner"; mkdir -p "${TMP}/save-runner"; : >"${TMP}/save-output"
+  jq -n --arg r "$1" '[{type: "system"}, {type: "result", result: $r}]' >"${TMP}/exec.json"
+  shift
+  out="$(env RUNNER_TEMP="${TMP}/save-runner" GITHUB_OUTPUT="${TMP}/save-output" EXECUTION_FILE="${TMP}/exec.json" \
+    HELD_CLAUDE="${OAUTH}" HELD_GITHUB_TOKEN="${GHTOK}" "$@" bash "${TMP}/save.sh" 2>&1)"
+  rc=$?
+  kept="$(cat "${TMP}/save-runner/verify-pr-review/final.md" 2>/dev/null || echo '<none>')"
+}
+run_save "${REVIEW}"
+[[ "${rc}" -eq 0 && "${kept}" == "${REVIEW}" ]] && grep -qx 'claude_ran=true' "${TMP}/save-output" \
+  && t_pass "save 1: a clean review is kept for the post job" || t_fail "save 1: rc=${rc}, kept '${kept}': ${out}"
+run_save "${REVIEW}"$'\n'"Its first 15: ${OAUTH:13:15}"
+[[ "${rc}" -eq 0 ]] && t_pass "save 1: 15 characters of a held secret are not enough to refuse" || t_fail "save 1b: rc=${rc}: ${out}"
+# No false refusals: SHAs, hex, base64 blobs, and base64 or hex of a SAMPLE token (its public prefix
+# is not part of what is compared).
+noise="$(printf '%s\n' "commit 0123456789abcdef0123456789abcdef01234567" \
+  "fixture: $(printf 'sk-ant-oat01-FAKEFAKEFAKE' | base64 | tr -d '\n') and $(printf 'sk-ant-o' | od -An -tx1)" \
+  "blob: $(head -c 450 /dev/urandom | base64 | tr -d '\n')" "hex: $(head -c 300 /dev/urandom | od -An -v -tx1 | tr -d ' \n')")"
+run_save "${REVIEW}"$'\n'"${noise}"
+[[ "${rc}" -eq 0 && "${kept}" == "${REVIEW}"$'\n'"${noise}" ]] && t_pass "save 1: a SHA, random base64 and hex, and a sample token's base64 and hex are kept" \
+  || t_fail "save 1d: rc=${rc}: ${out}"
+# The check fails closed: no Claude credential to compare against, or no way to build the spellings.
+cant='the check for secrets could not run'
+run_save "${REVIEW}" HELD_CLAUDE=''
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: with no Claude credential to compare against, nothing is kept" || t_fail "save 4: rc=${rc}: ${out}"
+run_save "${REVIEW}" HELD_CLAUDE='sk-ant-oat01-short'
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: nor with a Claude credential that is too short once its prefix is gone" || t_fail "save 4a: rc=${rc}: ${out}"
+failing() { # <command>: a stub of it that fails, in its own directory
+  mkdir -p "${TMP}/bad-$1"; printf '#!/usr/bin/env bash\nexit 2\n' >"${TMP}/bad-$1/$1"; chmod +x "${TMP}/bad-$1/$1"
+}
+failing base64; failing grep
+# base64 runs mid-way through building the spellings, so its own `|| return 1` is what this pins.
+run_save "${REVIEW}" PATH="${TMP}/bad-base64:${PATH}"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: when a spelling cannot be built (base64 fails), nothing is kept" || t_fail "save 4b: rc=${rc}: ${out}"
+run_save "${REVIEW}" PATH="${TMP}/bad-grep:${PATH}"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: when the shape check errs (grep exits 2), nothing is kept" || t_fail "save 4d: rc=${rc}: ${out}"
+[[ "${out}" != *rotate* ]] && t_pass "save 4: a check that could not run does not say to rotate the credential" || t_fail "save 4e: ${out}"
+# A long message with a shape at the top: grep stops at its first match, which must not read as clean.
+# Only GNU grep (CI's) stops early enough to kill a writer piped into it; BSD grep passes either way.
+run_save "eyJabcdefghijklmnopqrstuvw.eyJx"$'\n'"${REVIEW}"$'\n'"$(head -c 120000 /dev/zero | tr '\0' 'a' | fold -w 100)"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"shaped like a credential"* ]] && t_pass "save 4: a 120 KB message with a credential's shape on its first line is not kept" || t_fail "save 4f: rc=${rc}: ${out:0:200}"
+# Spellings bigger than a pipe's buffer: the writer must not die before awk has read them all.
+big="$(head -c 15000 /dev/urandom | base64 | tr -d '\n+/=')"
+run_save "${REVIEW}"$'\n'"leak: ${big:9000:40}" HELD_CLAUDE="${big}"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' ]] && t_pass "save 4: a leak of a ${#big}-character secret is caught too" || t_fail "save 4c: rc=${rc}: ${out:0:200}"
+rev_of() { awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' <<<"$1"; }
+spellings=(
+  "plain|${OAUTH}"
+  "16 characters of it|${OAUTH:13:16}"
+  "spaced out|$(sed 's/./& /g' <<<"${OAUTH:13:24}")"
+  "split over lines|$(fold -w 7 <<<"${OAUTH:13:30}")"
+  "upper-cased|$(tr '[:lower:]' '[:upper:]' <<<"${OAUTH:13:24}")"
+  "reversed|$(rev_of "${OAUTH:13:24}")"
+  "rot13|$(tr 'A-Za-z' 'N-ZA-Mn-za-m' <<<"${OAUTH:13:24}")"
+  "base64|$(printf '%s' "${OAUTH}" | base64 | tr -d '\n')"
+  "base64 after one more byte|$(printf 'x%s' "${OAUTH}" | base64 | tr -d '\n')"
+  "base64 after two more bytes|$(printf 'xy%s' "${OAUTH}" | base64 | tr -d '\n')"
+  "hex|$(printf '%s' "${OAUTH:13:24}" | od -An -tx1 | tr -d ' \n')"
+  "the job token without its prefix|${GHTOK:4}"
+  "an ANTHROPIC_API_KEY|sk-ant-api03-ZZ" # with HELD_CLAUDE set to a key below
+  "a credential shape it never held|see sk-ant-abcdefgh in the env"
+  "a credential shape split by a carriage return|see sk-ant-"$'\r'"abcdefgh in the env"
+)
+for s in "${spellings[@]}"; do
+  label="${s%%|*}" text="${s#*|}"
+  if [[ "${label}" == "an ANTHROPIC_API_KEY" ]]; then
+    run_save "${REVIEW}"$'\n'"leak: x9Lm2Qp7Rt4Vw8Yz3Bn6" HELD_CLAUDE='sk-ant-api03-x9Lm2Qp7Rt4Vw8Yz3Bn6Cd'
+  else
+    run_save "${REVIEW}"$'\n'"leak: ${text}"
+  fi
+  if [[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"Review not kept"* && "${out}" != *Q7vR2mXk9* && "${out}" != *x9Lm2Qp7* ]] \
+    && ! grep -q 'claude_ran' "${TMP}/save-output"; then
+    t_pass "save 2: a review carrying the secret ${label} is not kept, and the log does not repeat it"
+  else
+    t_fail "save 2: ${label}: rc=${rc}, kept '${kept:0:40}': ${out}"
+  fi
+done
+run_save '' EXECUTION_FILE=''
+[[ "${rc}" -eq 0 && "${kept}" == '' ]] && grep -qx 'claude_ran=false' "${TMP}/save-output" \
+  && t_pass "save 3: Claude never ran: an empty file and claude_ran=false" || t_fail "save 3: rc=${rc}: ${out}"
+
 # --- the jobs ----------------------------------------------------------------------------------------
 job() { awk -v j="  $1:" '$0 == j {on = 1; print; next} on && /^  [A-Za-z_][A-Za-z0-9_-]*:[[:space:]]*$/ {on = 0} on' "${WORKFLOW}"; }
 perms_of() { awk '/^    permissions:$/ {on = 1; next} on && /^      / {print; next} on {exit}' <<<"$1" | tr -d ' ' | sort | tr '\n' ' '; }
@@ -298,6 +441,40 @@ grep -qx '        run: rm -f .claude/settings.json .claude/settings.local.json .
 [[ "$(grep -c 'uses: anthropics/claude-code-action' "${WORKFLOW}")" -eq 1 ]] && ! nc "$(cat "${WORKFLOW}")" | grep -q 'always()' \
   && t_pass "job: one model step, and nothing runs regardless of the steps before it" || t_fail "job: a second model step or an always()"
 grep -q 'name: verify-pr-review' <<<"${review_job}" && t_pass "job: the review job uploads the final message" || t_fail "job: no upload of the review"
+step_of() { awk -v id="$1" '$0 == "        id: " id {on = 1; next} on && /^      - / {exit} on' <<<"${review_job}"; }
+grep -qx '          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.scrub.outputs.value }}' <<<"$(step_of claude-review)" \
+  && t_pass "job: the model step's env scrub (#1364) is what the scrub step decided" \
+  || t_fail "job: the model step does not take CLAUDE_CODE_SUBPROCESS_ENV_SCRUB from the scrub step"
+order="$(grep -oE '^        id: (drop_settings|scrub|claude-review)$' <<<"${review_job}" | sed 's/^        id: //' | tr '\n' '|')"
+[[ "${order}" == "drop_settings|scrub|claude-review|" ]] && t_pass "job: the scrub is decided right before the model step" || t_fail "job: the steps run as ${order}"
+# The scrub step's real block: on only where bwrap can make a sandbox (Claude Code will not start
+# with the scrub on and no working bwrap), off explicitly and said so elsewhere.
+extract_run_block "${WORKFLOW}" scrub >"${TMP}/scrub.sh"
+[[ -s "${TMP}/scrub.sh" ]] || t_fail "could not extract the scrub step's run block"
+BASH_BIN="$(command -v bash)"
+scrub_with() { # <bwrap exit code, or "none"> ; sets value, out
+  rm -rf "${TMP}/scrub-bin"; mkdir -p "${TMP}/scrub-bin"; : >"${TMP}/scrub-out"
+  [[ "$1" == none ]] || { printf '#!%s\nexit %s\n' "${BASH_BIN}" "$1" >"${TMP}/scrub-bin/bwrap"; chmod +x "${TMP}/scrub-bin/bwrap"; }
+  out="$(env -i PATH="${TMP}/scrub-bin" GITHUB_OUTPUT="${TMP}/scrub-out" "${BASH_BIN}" "${TMP}/scrub.sh" 2>&1)"
+  value="$(sed -n 's/^value=//p' "${TMP}/scrub-out")"
+}
+scrub_with 0
+[[ "${value}" == 1 && -z "${out}" ]] && t_pass "scrub: a bwrap that can sandbox turns the scrub on" || t_fail "scrub: working bwrap gave value='${value}': ${out}"
+scrub_with 1
+[[ "${value}" == 0 && "${out}" == *"Model shell not scrubbed"* ]] && t_pass "scrub: a bwrap that cannot sandbox turns it off, and says so" || t_fail "scrub: failing bwrap gave value='${value}': ${out}"
+scrub_with none
+[[ "${value}" == 0 && "${out}" == *"Model shell not scrubbed"* ]] && t_pass "scrub: no bwrap turns it off, and says so" || t_fail "scrub: no bwrap gave value='${value}': ${out}"
+save_env="$(step_of save)"
+grep -qx '          HELD_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' <<<"${save_env}" \
+  && grep -qx '          HELD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}' <<<"${save_env}" \
+  && t_pass "job: the save step checks against every secret the review job holds" || t_fail "job: the save step is missing a held secret"
+save_shapes="$(sed -n "s/^          SHAPES='\\(.*\\)'\$/\\1/p" <<<"${save_env}")"
+post_shapes="$(sed -n "s/^          if grep -qE '\\(.*\\)' \"\\\${body}\"; then\$/\\1/p" <<<"${post_job}")"
+[[ -n "${save_shapes}" && "${save_shapes}" == "${post_shapes}" ]] && t_pass "job: the save step and the post job check the same credential shapes" \
+  || t_fail "job: the credential shapes differ: save '${save_shapes}' post '${post_shapes}'"
+upload_if="$(awk '/^        id: save$/ {on = 1} on && /uses: actions\/upload-artifact/ {up = 1; next} up && /^        if: / {print; exit}' <<<"${review_job}")"
+[[ "${upload_if}" != *always* && "${upload_if}" != *failure* && "${upload_if}" != *'!cancelled'* ]] \
+  && t_pass "job: the upload runs only after the save step passed" || t_fail "job: the upload runs after a failed save: ${upload_if}"
 
 printf '\n[review-post] %d passed, %d failed\n' "${pass}" "${fail}"
 [[ "${fail}" -eq 0 ]]
