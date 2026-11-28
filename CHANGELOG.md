@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Review: a value the review model passes to `review-gh` can no longer come back to it through gh,
+  and its final message is no longer kept when it carries a secret the job held (sproobo-v6 #1364).
+  `--state`, `--sort`, `--order` and `--match` take only gh's own words for each verb (gh repeats a
+  word it rejects in its error), free text is capped at 256 characters with no run of base64url
+  characters over 64, and gh's error text stays inside `review-gh`, which reports only "gh failed",
+  "not found" or "rate limited" with the exit code. The model step sets
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so the shell that runs its commands has no Claude credential
+  and no Actions runtime or OIDC token; `GH_TOKEN`, the read-only token `review-gh` needs, stays. The
+  save step checks the final message before anything is uploaded, against the values of
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and the job's `GITHUB_TOKEN` (any 16 letters and
+  digits of one, ignoring case, punctuation and spacing, also reversed, rot13, base64 or hex) and
+  against the credential shapes the post job checks. A message that fails is neither uploaded nor
+  posted, and the review job fails. Installed repositories need an update to get it.
+
 ## 0.12.4 (2026-11-27)
 
 - Inbox: a request comment that is too long to move whole when the inbox rotates is no longer cut

@@ -109,11 +109,15 @@ The model never shares a job with a write-capable token, and nothing it wrote is
   cache scope the default branch and PRs never read, and the code job restores no caches.
 - **The review model cannot write.** The `claude-review` job's token is read-only and it has no
   `id-token` grant. The model has no tool that writes, its reads stop at the checkout, and it reaches
-  `gh` only through `review-gh`, which refuses `--jq`, `--template`, `--repo` and host arguments and
-  hides the environment from gh. Its final message is the review; the `post-review` job, which runs
-  no model and checks out nothing, posts it to the run's PR as `claude[bot]` with a Claude App token
-  it mints from its own OIDC token and revokes, and refuses one that carries text shaped like a
-  credential. `/verify-pr` frames everything in the PR as data.
+  `gh` only through `review-gh`, which refuses `--jq`, `--template`, `--repo` and host arguments,
+  takes only gh's own words for `--state`, `--sort`, `--order` and `--match`, limits free text, keeps
+  gh's error text to itself and hides the environment from gh. The shell that runs its commands has
+  the Claude credential and the runner's tokens scrubbed from its environment. Its final message is
+  the review: the job keeps it as an artifact only when it carries none of the secrets the job held
+  (checked in the spellings a model can make without running code) and no text shaped like a
+  credential. The `post-review` job, which runs no model and checks out nothing, posts it to the
+  run's PR as `claude[bot]` with a Claude App token it mints from its own OIDC token and revokes,
+  and checks the credential shapes again. `/verify-pr` frames everything in the PR as data.
 - **The review runs the PR's code.** `claude-code-review.yml` checks out the PR and runs its
   `.github/actions/install-gh` and `.claude/` with the Claude credential in reach (the job drops
   the checkout's Claude settings and `.mcp.json` before the model starts). A dispatch refuses

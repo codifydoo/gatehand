@@ -196,39 +196,59 @@ jobs:
           # An ALLOWLIST, never a list of refusals: gh's flag parser accepts combined short flags
           # (`-cq '$ENV'` is -c and --jq), attached values (`-L5`) and `--`, so every flag must be
           # one this verb may use, spelled as its own token, and every value has a shape.
-          #   flags: name:v takes a value; positionals: num = PR or issue numbers, text = a query.
+          #   flags: name:class takes a value of that class (value_ok); positionals: num = PR or
+          #   issue numbers, text = a query.
           case "${1:-} ${2:-}" in
-            "pr view"|"issue view") flags="--json:v --comments -c"; pos=num ;;
+            "pr view"|"issue view") flags="--json:json --comments -c"; pos=num ;;
             "pr diff") flags="--patch --name-only"; pos=num ;;
-            "pr list") flags="--state:v -s:v --limit:v -L:v --json:v --search:v -S:v --base:v -B:v --label:v -l:v --author:v -A:v"; pos=none ;;
-            "search prs"|"search issues"|"search code"|"search commits") flags="--limit:v -L:v --json:v --state:v --match:v --sort:v --order:v"; pos=text ;;
+            "pr list") flags="--state:prstate -s:prstate --limit:n -L:n --json:json --search:text -S:text --base:text -B:text --label:text -l:text --author:text -A:text"; pos=none ;;
+            "search prs"|"search issues") flags="--limit:n -L:n --json:json --state:state --match:match --sort:sort --order:order"; pos=text ;;
+            "search code") flags="--limit:n -L:n --json:json --match:codematch"; pos=text ;;
+            "search commits") flags="--limit:n -L:n --json:json --sort:commitsort --order:order"; pos=text ;;
             *) die "only pr view, pr diff, pr list, issue view and search prs|issues|code|commits are allowed" ;;
           esac
-          value_ok() { # <flag> <value>
+          # gh repeats a value it rejects in its error, and the calling shell may have expanded a
+          # variable into that value (#1364). So a flag that takes one of gh's words takes only those
+          # words, free text has a shape and a length limit, and gh's error text stays in here (below).
+          value_ok() { # <class> <value>
             case "$1" in
-              --json) [[ "$2" =~ ^[A-Za-z][A-Za-z,]*$ ]] ;;
-              --limit|-L) [[ "$2" =~ ^[0-9]{1,4}$ ]] ;;
-              *) [[ "$2" =~ ^[A-Za-z0-9\ :._,\"\'#()+-]*$ && "$2" != *://* && "$2" != -* ]] ;;
+              json) [[ "$2" =~ ^[A-Za-z][A-Za-z,]*$ ]] && runs_ok "$2" ;;
+              n) [[ "$2" =~ ^[0-9]{1,4}$ ]] ;;
+              prstate) [[ "$2" =~ ^(open|closed|merged|all)$ ]] ;;
+              state) [[ "$2" =~ ^(open|closed)$ ]] ;;
+              order) [[ "$2" =~ ^(asc|desc)$ ]] ;;
+              sort) [[ "$2" =~ ^(comments|created|interactions|reactions|reactions-\+1|reactions--1|reactions-heart|reactions-smile|reactions-tada|reactions-thinking_face|updated)$ ]] ;;
+              commitsort) [[ "$2" =~ ^(author-date|committer-date)$ ]] ;;
+              match) [[ "$2" =~ ^(title|body|comments)(,(title|body|comments))*$ ]] ;;
+              codematch) [[ "$2" =~ ^(file|path)(,(file|path))*$ ]] ;;
+              text) [[ ${#2} -le 256 && "$2" =~ ^[A-Za-z0-9\ :._,\"\'#()+-]*$ && "$2" != *://* && "$2" != -* ]] && runs_ok "$2" ;;
+              *) false ;;
             esac
           }
-          want=""
+          # No run of base64url characters longer than 64: a credential is one long run, while a word,
+          # a label, a branch name or a 40-character commit SHA is not.
+          runs_ok() {
+            local w
+            for w in ${1//[^A-Za-z0-9_-]/ }; do [[ ${#w} -le 64 ]] || return 1; done
+          }
+          want="" wantname=""
           for a in "${@:3}"; do
             if [[ -n "${want}" ]]; then
-              value_ok "${want}" "${a}" || die "that value for ${want} is not allowed"
-              want=""
+              value_ok "${want}" "${a}" || die "that value for ${wantname} is not allowed"
+              want="" wantname=""
               continue
             fi
             if [[ "${a}" == -* ]]; then
               name="${a%%=*}" val=""
               [[ "${a}" == *=* ]] && val="${a#*=}"
               hit=""
-              for f in ${flags}; do [[ "${f%:v}" == "${name}" ]] && hit="${f}"; done
+              for f in ${flags}; do [[ "${f%%:*}" == "${name}" ]] && hit="${f}"; done
               [[ -n "${hit}" ]] || die "a flag that is not on this verb's list is not allowed"
-              if [[ "${hit}" == *:v ]]; then
+              if [[ "${hit}" == *:* ]]; then
                 if [[ "${a}" == *=* ]]; then
-                  [[ "${name}" == --* ]] && value_ok "${name}" "${val}" || die "that value for ${name} is not allowed"
+                  [[ "${name}" == --* ]] && value_ok "${hit#*:}" "${val}" || die "that value for ${name} is not allowed"
                 else
-                  want="${name}"
+                  want="${hit#*:}" wantname="${name}"
                 fi
               else
                 [[ "${a}" != *=* ]] || die "${name} takes no value"
@@ -237,16 +257,24 @@ jobs:
             fi
             case "${pos}" in
               num) [[ "${a}" =~ ^[1-9][0-9]{0,8}$ ]] || die "only a PR or issue number is allowed" ;;
-              text) value_ok query "${a}" || die "that search text is not allowed" ;;
+              text) value_ok text "${a}" || die "that search text is not allowed" ;;
               *) die "no argument is allowed here but flags" ;;
             esac
           done
-          [[ -z "${want}" ]] || die "${want} needs a value"
+          [[ -z "${want}" ]] || die "${wantname} needs a value"
           cfg="$(mktemp -d)"
           trap 'rm -rf "${cfg}"' EXIT
+          rc=0
           env -i PATH=/usr/bin:/bin HOME="${cfg}" GH_CONFIG_DIR="${cfg}" GH_HOST="${HOST}" GH_REPO="${REPO}" \
             GH_TOKEN="${GH_TOKEN:?}" GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1 \
-            "${REAL_GH}" "$@"
+            "${REAL_GH}" "$@" 2>"${cfg}/err" || rc=$?
+          # gh's own words never reach the caller: they can repeat an argument. A fixed reason does.
+          if [[ "${rc}" -ne 0 ]]; then
+            why="gh failed"
+            grep -qiE 'not found|could not resolve' "${cfg}/err" && why="not found"
+            grep -qiE 'rate limit' "${cfg}/err" && why="rate limited"
+            die "${why} (exit ${rc}); gh's own message is not shown"
+          fi
           WRAP
           } >"$RUNNER_TEMP/review-bin/review-gh"
           chmod 0755 "$RUNNER_TEMP/review-bin/review-gh"
@@ -273,6 +301,12 @@ jobs:
         # MUST stay identical; Gatehand's tests/workflows/review-dedup.test.sh pins them together.
         if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
         uses: anthropics/claude-code-action@61a9c274fa7110a66dfafc1bbbced03833eb25fe # v1.0.269
+        env:
+          # The shell that runs the model's commands gets no Claude credential and no runner token
+          # (#1364): Claude Code strips the Anthropic, cloud and Actions runtime/OIDC secrets from
+          # its subprocesses' environment. GH_TOKEN, the read-only token review-gh needs, stays.
+          # Set here, not left to the CLI's default, which differs between versions.
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
         with:
           @@CLAUDE_AUTH@@
           # LOAD-BEARING for the autonomous agents. The action refuses any non-User actor not named
@@ -330,20 +364,68 @@ jobs:
           # or https://code.claude.com/docs/en/cli-reference for available options
 
       # The model has exited. Its final message (the `result` of the execution file) is the review;
-      # it goes to the post-review job as an artifact, whatever it says: that job, which runs no
-      # model and no code from the PR, decides whether it can be posted. An empty file when Claude
-      # never ran or said nothing: the post job tells the two apart by `claude_ran`.
+      # it goes to the post-review job as an artifact, and that job, which runs no model and no code
+      # from the PR, decides whether it can be posted. But the artifact is readable by anyone who can
+      # read this repository's runs, so a message that carries a secret this job held is never kept
+      # (#1364): it is checked here first, against the secrets' own values in the spellings a model
+      # could produce without running code (any 16 letters and digits of the value, with case,
+      # punctuation and spacing ignored, reversed, rot13, base64 or hex), and against the credential
+      # shapes the post job also checks. A refusal fails the step, so nothing is uploaded and the
+      # post job does not run. An empty file when Claude never ran or said nothing: the post job
+      # tells the two apart by `claude_ran`.
       - name: save the review for the post job
         id: save
         if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
         env:
           EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
+          HELD_CLAUDE_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          HELD_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          HELD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/verify-pr-review"
           mkdir -p "$RUNNER_TEMP/verify-pr-review"
+          norm() { tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9'; }
+          # held_forms: one line per spelling of each held secret, already normalized. Every line
+          # checks its own status: errexit does not reach into the $(…) that calls this.
+          held_forms() {
+            local s k
+            for s in "${HELD_CLAUDE_OAUTH:-}" "${HELD_ANTHROPIC_KEY:-}" "${HELD_GITHUB_TOKEN:-}"; do
+              [[ ${#s} -ge 16 ]] || continue
+              { printf '%s' "${s}" | norm && echo; } || return 1
+              printf '%s' "${s}" | norm | awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' || return 1
+              # rot13 is ASCII by definition, and norm leaves only a-z and 0-9.
+              # shellcheck disable=SC2018,SC2019
+              { printf '%s' "${s}" | norm | tr 'a-z' 'n-za-m' && echo; } || return 1
+              for k in 0 1 2; do { printf '%s' "${s:k}" | base64 | tr -d '\n' | norm && echo; } || return 1; done
+              { printf '%s' "${s}" | od -An -tx1 | tr -cd '0-9a-f' && echo; } || return 1
+            done
+          }
+          # leaks <file>: true when the file holds any 16 characters in a row of a held secret's
+          # spellings, or a credential's shape. Prints nothing of either.
+          leaks() {
+            local text forms hit=0
+            # A failure to build the spellings counts as a leak: this check fails closed.
+            forms="$(held_forms)" || return 0
+            text="$(mktemp)"
+            norm <"$1" >"${text}"
+            # The spellings reach awk through a pipe from a builtin, never a file.
+            printf '%s\n' "${forms}" | awk -v tf="${text}" 'BEGIN { while ((getline l < tf) > 0) t = t l }
+              { for (i = 1; i + 15 <= length($0); i++) if (index(t, substr($0, i, 16))) { hit = 1; exit } }
+              END { exit !hit }' && hit=1
+            rm -f "${text}"
+            [[ "${hit}" == 1 ]] && return 0
+            grep -qE 'sk-ant-[A-Za-z0-9_-]{8}|gh[opsur]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|-----BEGIN [A-Z ]*PRIVATE KEY|ACTIONS_(ID_TOKEN_REQUEST|RUNTIME)_TOKEN|eyJ[A-Za-z0-9_-]{20,}\.eyJ' "$1"
+          }
           if [[ -n "${EXECUTION_FILE:-}" && -s "${EXECUTION_FILE}" ]]; then
-            jq -r '[.[]? | select(.type? == "result")] | last | .result // empty' "${EXECUTION_FILE}" >"$RUNNER_TEMP/verify-pr-review/final.md"
+            held="$(mktemp)"
+            jq -r '[.[]? | select(.type? == "result")] | last | .result // empty' "${EXECUTION_FILE}" >"${held}"
+            if leaks "${held}"; then
+              rm -f "${held}"
+              echo "::error title=Review not kept::the review's final message carries a secret this job held, or text shaped like a credential, so it was neither saved nor posted. Read the PR before trusting it, and rotate the Claude credential if the PR is not yours."
+              exit 1
+            fi
+            mv "${held}" "$RUNNER_TEMP/verify-pr-review/final.md"
             echo "claude_ran=true" >>"$GITHUB_OUTPUT"
           else
             : >"$RUNNER_TEMP/verify-pr-review/final.md"
