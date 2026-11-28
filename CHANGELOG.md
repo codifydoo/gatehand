@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.5 (2026-11-28)
 
 - Review: a value the review model passes to `review-gh` can no longer come back to it through gh,
   and its final message is no longer kept when it carries a secret the job held (sproobo-v6 #1364).
