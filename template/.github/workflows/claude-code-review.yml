@@ -378,8 +378,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
         env:
           EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
-          HELD_CLAUDE_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          HELD_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          HELD_CLAUDE: @@CLAUDE_SECRET@@
           HELD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -390,7 +389,7 @@ jobs:
           # checks its own status: errexit does not reach into the $(…) that calls this.
           held_forms() {
             local s k
-            for s in "${HELD_CLAUDE_OAUTH:-}" "${HELD_ANTHROPIC_KEY:-}" "${HELD_GITHUB_TOKEN:-}"; do
+            for s in "${HELD_CLAUDE:-}" "${HELD_GITHUB_TOKEN:-}"; do
               [[ ${#s} -ge 16 ]] || continue
               { printf '%s' "${s}" | norm && echo; } || return 1
               printf '%s' "${s}" | norm | awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' || return 1

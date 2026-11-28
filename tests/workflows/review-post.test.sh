@@ -341,7 +341,7 @@ run_save() { # <final message> [VAR=value…]; sets rc, out, kept
   jq -n --arg r "$1" '[{type: "system"}, {type: "result", result: $r}]' >"${TMP}/exec.json"
   shift
   out="$(env RUNNER_TEMP="${TMP}/save-runner" GITHUB_OUTPUT="${TMP}/save-output" EXECUTION_FILE="${TMP}/exec.json" \
-    HELD_CLAUDE_OAUTH="${OAUTH}" HELD_ANTHROPIC_KEY='' HELD_GITHUB_TOKEN="${GHTOK}" "$@" bash "${TMP}/save.sh" 2>&1)"
+    HELD_CLAUDE="${OAUTH}" HELD_GITHUB_TOKEN="${GHTOK}" "$@" bash "${TMP}/save.sh" 2>&1)"
   rc=$?
   kept="$(cat "${TMP}/save-runner/verify-pr-review/final.md" 2>/dev/null || echo '<none>')"
 }
@@ -350,7 +350,7 @@ run_save "${REVIEW}"
   && t_pass "save 1: a clean review is kept for the post job" || t_fail "save 1: rc=${rc}, kept '${kept}': ${out}"
 run_save "${REVIEW}"$'\n'"Its first 15: ${OAUTH:13:15}"
 [[ "${rc}" -eq 0 ]] && t_pass "save 1: 15 characters of a held secret are not enough to refuse" || t_fail "save 1b: rc=${rc}: ${out}"
-run_save "${REVIEW}" HELD_CLAUDE_OAUTH='' HELD_GITHUB_TOKEN=''
+run_save "${REVIEW}" HELD_CLAUDE='' HELD_GITHUB_TOKEN=''
 [[ "${rc}" -eq 0 && "${kept}" == "${REVIEW}" ]] && t_pass "save 1: no held secrets, nothing to compare" || t_fail "save 1c: rc=${rc}: ${out}"
 rev_of() { awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' <<<"$1"; }
 spellings=(
@@ -366,13 +366,13 @@ spellings=(
   "base64 after two more bytes|$(printf 'xy%s' "${OAUTH}" | base64 | tr -d '\n')"
   "hex|$(printf '%s' "${OAUTH:13:24}" | od -An -tx1 | tr -d ' \n')"
   "the job token without its prefix|${GHTOK:4}"
-  "an ANTHROPIC_API_KEY|sk-ant-api03-ZZ" # with HELD_ANTHROPIC_KEY set below
+  "an ANTHROPIC_API_KEY|sk-ant-api03-ZZ" # with HELD_CLAUDE set to a key below
   "a credential shape it never held|see sk-ant-abcdefgh in the env"
 )
 for s in "${spellings[@]}"; do
   label="${s%%|*}" text="${s#*|}"
   if [[ "${label}" == "an ANTHROPIC_API_KEY" ]]; then
-    run_save "${REVIEW}"$'\n'"leak: x9Lm2Qp7Rt4Vw8Yz3Bn6" HELD_ANTHROPIC_KEY='sk-ant-api03-x9Lm2Qp7Rt4Vw8Yz3Bn6Cd'
+    run_save "${REVIEW}"$'\n'"leak: x9Lm2Qp7Rt4Vw8Yz3Bn6" HELD_CLAUDE='sk-ant-api03-x9Lm2Qp7Rt4Vw8Yz3Bn6Cd'
   else
     run_save "${REVIEW}"$'\n'"leak: ${text}"
   fi
@@ -415,8 +415,7 @@ grep -qx '          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"' <<<"$(step_of claude-
   && t_pass "job: the model's subprocesses run with the Claude credential and runner tokens scrubbed (#1364)" \
   || t_fail "job: the model step does not set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"
 save_env="$(step_of save)"
-grep -qx '          HELD_CLAUDE_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' <<<"${save_env}" \
-  && grep -qx '          HELD_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY }}' <<<"${save_env}" \
+grep -qx '          HELD_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' <<<"${save_env}" \
   && grep -qx '          HELD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}' <<<"${save_env}" \
   && t_pass "job: the save step checks against every secret the review job holds" || t_fail "job: the save step is missing a held secret"
 upload_if="$(awk '/^        id: save$/ {on = 1} on && /uses: actions\/upload-artifact/ {up = 1; next} up && /^        if: / {print; exit}' <<<"${review_job}")"

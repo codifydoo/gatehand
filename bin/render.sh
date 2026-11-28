@@ -155,6 +155,8 @@ case "$(p '.claude.auth // "oauth"')" in
   api-key) CLAUDE_AUTH='anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}' ;;
   *) die "policy.json: claude.auth must be oauth or api-key" ;;
 esac
+# The same secret on its own: the review's save step checks the final message against its value.
+CLAUDE_SECRET="${CLAUDE_AUTH#*: }"
 # The coder and fixer run code the model wrote, so that code can read their credential.
 # claude.agentAuth gives them their own: "api-key" reads ANTHROPIC_API_KEY_AGENTS, a secret no other
 # workflow uses, so a key lost from an agent job is not the review's or your subscription.
@@ -249,7 +251,7 @@ else
   fi
 fi
 
-PLACEHOLDERS=(RUNS_ON_AGENT RUNS_ON_CI RUNS_ON_REVIEW BOT_SLUG REVIEW_BOT_LOGIN BASE_BRANCH CLAUDE_AUTH
+PLACEHOLDERS=(RUNS_ON_AGENT RUNS_ON_CI RUNS_ON_REVIEW BOT_SLUG REVIEW_BOT_LOGIN BASE_BRANCH CLAUDE_AUTH CLAUDE_SECRET
   CLAUDE_AGENT_AUTH   CI_WORKFLOW_NAME CODER_MODEL CODER_MAX_TURNS CODER_TIMEOUT FIXER_MODEL FIXER_MAX_TURNS FIXER_TIMEOUT
   REVIEW_MODEL CRON_CODER CRON_SWEEP CRON_MERGE CRON_TRIAGE CRON_DIGEST AGENT_ALLOWED_TOOLS
   AGENT_ALLOWED_TOOLS_FM AGENT_DISALLOWED_TOOLS CODER_GROUP CODER_PICK_TOKEN_STEP)
