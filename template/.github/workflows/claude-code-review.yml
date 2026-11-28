@@ -393,11 +393,11 @@ jobs:
           # checks its own status, as errexit does not reach into the $(…) that calls this. The
           # Claude credential must be there: the review cannot have run without it.
           held_forms() {
-            local s k
-            [[ ${#HELD_CLAUDE} -ge 16 ]] || return 1
+            local s k claude=1
             for s in "${HELD_CLAUDE}" "${HELD_GITHUB_TOKEN}"; do
               [[ "${s}" =~ ^(sk-ant-[a-z]+[0-9]*-|gh[opsur]_|github_pat_) ]] && s="${s#"${BASH_REMATCH[0]}"}"
-              [[ ${#s} -ge 16 ]] || continue
+              if [[ ${#s} -lt 16 ]]; then [[ "${claude}" == 1 ]] && return 1; continue; fi
+              claude=0
               { printf '%s' "${s}" | norm && echo; } || return 1
               printf '%s' "${s}" | norm | awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' || return 1
               # rot13 is ASCII by definition, and norm leaves only a-z and 0-9.
@@ -407,30 +407,44 @@ jobs:
               { printf '%s' "${s}" | od -An -v -tx1 | tr -cd '0-9a-f' && echo; } || return 1
             done
           }
-          # leaks <file>: true when the file holds any 16 characters in a row of a held secret's
-          # spellings, or a credential's shape; also true when the check itself fails (it fails
-          # closed: only awk's exact "clean" lets a message through). Prints nothing of either.
+          # leaks <file>: says why the file must not be kept (sets `why`), or returns 1 when it is clean:
+          # no 16 characters in a row of a held secret's spellings and no credential's shape. It fails
+          # closed: whatever goes wrong in the check itself counts as a reason too. Prints nothing of
+          # the file or the secrets.
           leaks() {
-            local text forms verdict
+            local text forms verdict st=0
+            why="the check for secrets could not run"
             forms="$(held_forms)" || return 0
             text="$(mktemp)" || return 0
             norm <"$1" >"${text}" || { rm -f "${text}"; return 0; }
             # The spellings reach awk through a pipe from a builtin, never a file, and awk reads all
-            # of them (no early exit, so the writer never meets a closed pipe).
-            verdict="$(printf '%s\n' "${forms}" | awk -v tf="${text}" 'BEGIN { while ((getline l < tf) > 0) t = t l }
-              !hit { for (i = 1; i + 15 <= length($0); i++) if (index(t, substr($0, i, 16))) { hit = 1; break } }
-              END { print (hit ? "hit" : "clean") }')" || verdict=error
+            # of them (no early exit, so the writer never meets a closed pipe). Only "clean" passes.
+            verdict="$(printf '%s\n' "${forms}" | awk -v tf="${text}" 'BEGIN { while ((r = (getline l < tf)) > 0) t = t l; if (r < 0) bad = 1 }
+              !hit && !bad { for (i = 1; i + 15 <= length($0); i++) if (index(t, substr($0, i, 16))) { hit = 1; break } }
+              END { print (bad ? "error" : hit ? "hit" : "clean") }')" || verdict=error
+            [[ "${verdict}" == hit ]] && why="it carries a secret this job held"
+            [[ "${verdict}" == clean ]] || { rm -f "${text}"; return 0; }
+            # The shapes, on the text with carriage returns gone (as the post job reads it). A file, not
+            # a pipe: grep stops at its first match, and its writer would die of SIGPIPE. Only grep's
+            # "no match" (1) is clean; an error (2) is not.
+            tr -d '\r' <"$1" >"${text}" || { rm -f "${text}"; return 0; }
+            grep -qE "${SHAPES}" "${text}" || st=$?
             rm -f "${text}"
-            [[ "${verdict}" == clean ]] || return 0
-            # Not grep -q: under pipefail its early exit can kill tr and turn a match into a miss.
-            tr -d '\r' <"$1" | grep -E "${SHAPES}" >/dev/null
+            [[ "${st}" == 0 ]] && why="it carries text shaped like a credential"
+            [[ "${st}" == 1 ]] && return 1
+            return 0
           }
           if [[ -n "${EXECUTION_FILE:-}" && -s "${EXECUTION_FILE}" ]]; then
             held="$(mktemp)"
             jq -r '[.[]? | select(.type? == "result")] | last | .result // empty' "${EXECUTION_FILE}" >"${held}"
+            why=""
             if leaks "${held}"; then
               rm -f "${held}"
-              echo "::error title=Review not kept::the review's final message carries a secret this job held, or text shaped like a credential, so it was neither saved nor posted. Read the PR before trusting it, and rotate the Claude credential if the PR is not yours."
+              if [[ "${why}" == "the check for secrets could not run" ]]; then
+                echo "::error title=Review not kept::${why}, so the review's final message was neither saved nor posted. Nothing was found in it; dispatch the review again."
+              else
+                echo "::error title=Review not kept::${why}, so the review's final message was neither saved nor posted. Read the PR before trusting it, and rotate the Claude credential if the PR is not yours."
+              fi
               exit 1
             fi
             mv "${held}" "$RUNNER_TEMP/verify-pr-review/final.md"
