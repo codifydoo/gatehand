@@ -617,8 +617,8 @@ if stub_gh_any_body "kind=untrusted -->"; then t_pass "untrusted change: an 'unt
 # step under its `name:`. A 504 on a toolchain download fails 'project toolchain'. codesteps moves
 # the one failure to another step.
 CODE_STEPS=('Set up job' 'Run actions/checkout@v7' 'agent directory' 'project system packages' 'project toolchain'
-  'project dependencies' 'Run actions/download-artifact@v4' 'prepare the work branch' 'drop sudo' 'implement'
-  'package the work' 'Run actions/upload-artifact@v4')
+  'project dependencies' 'Run actions/download-artifact@v8' 'prepare the work branch' 'drop sudo' 'implement'
+  'package the work' 'Run actions/upload-artifact@v7')
 codesteps() { # codesteps <failed-step> [job-name]
   printf '%s\n' "${CODE_STEPS[@]}" | jq -R . | jq -sc --arg f "$1" --arg j "${2:-implement (agent)}" '
     (index($f)) as $i | to_entries

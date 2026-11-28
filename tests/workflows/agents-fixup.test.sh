@@ -818,7 +818,7 @@ if stub_gh_any_body "agent:fix-no-attempt"; then t_fail "a fix job whose steps s
 # <failed-step> "fix" is a failure of the model step itself.
 FIX_STEPS=('Set up job' "main's system setup" 'project system packages' 'drop sudo' 'Run actions/checkout@v7'
   'agent directory' "main's agent setup" "exclude main's agent setup from git" 'project toolchain'
-  'project dependencies' "remove main's agent setup" 'Run actions/download-artifact@v4'
+  'project dependencies' "remove main's agent setup" 'Run actions/download-artifact@v8'
   'prepare the work branch' 'fix' 'package the work')
 fixsteps() {
   local steps

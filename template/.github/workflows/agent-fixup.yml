@@ -172,7 +172,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/task"
           TASK_FILE="$RUNNER_TEMP/task/task.md" bash .github/scripts/agent-fixup.sh preflight
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.pre.outputs.go == 'true'
         with:
           name: agent-fix-task
@@ -246,7 +246,7 @@ jobs:
       - name: remove main's agent setup
         id: drop_main
         run: rm -rf .agents-main
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: agent-fix-task
           path: ${{ runner.temp }}/agent
@@ -305,7 +305,7 @@ jobs:
               > "$out/metrics.json" || echo '{}' > "$out/metrics.json"
           fi
           ls -la "$out"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && steps.agent.outcome != 'skipped'
         with:
           name: agent-fix-outbox
@@ -371,7 +371,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: gh auth status
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: always()
         continue-on-error: true
         with:

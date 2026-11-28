@@ -173,7 +173,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/task"
           bash .github/scripts/agent-state.sh snapshot "$ISSUE" "$RUNNER_TEMP/task/task.md" "$SINCE"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.gate.outputs.go == 'true' && steps.pick.outputs.issue != ''
         with:
           name: agent-task
@@ -221,7 +221,7 @@ jobs:
         uses: ./.github/agents/toolchain
       - name: project dependencies
         uses: ./.github/agents/dependencies
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: agent-task
           path: ${{ runner.temp }}/agent
@@ -310,7 +310,7 @@ jobs:
               > "$out/metrics.json" || echo '{}' > "$out/metrics.json"
           fi
           ls -la "$out"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && steps.agent.outcome != 'skipped'
         with:
           name: agent-outbox
@@ -325,7 +325,7 @@ jobs:
       - name: keep the transcript
         if: always() && steps.agent.outcome != 'skipped' && vars.AGENT_KEEP_TRANSCRIPT == 'true' && steps.agent.outputs.execution_file != ''
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: agent-transcript
           path: ${{ steps.agent.outputs.execution_file }}
@@ -372,7 +372,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: gh auth status
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: always()
         continue-on-error: true # a code job that never started leaves no artifact; publish says so
         with:
