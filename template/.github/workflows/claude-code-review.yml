@@ -441,7 +441,7 @@ jobs:
             if leaks "${held}"; then
               rm -f "${held}"
               if [[ "${why}" == "the check for secrets could not run" ]]; then
-                echo "::error title=Review not kept::${why}, so the review's final message was neither saved nor posted. Nothing was found in it; dispatch the review again."
+                echo "::error title=Review not kept::${why}, so the review's final message was not checked, and was neither saved nor posted. Check that the Claude secret is set, then dispatch the review again."
               else
                 echo "::error title=Review not kept::${why}, so the review's final message was neither saved nor posted. Read the PR before trusting it, and rotate the Claude credential if the PR is not yours."
               fi

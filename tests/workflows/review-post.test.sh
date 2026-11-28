@@ -363,7 +363,7 @@ cant='the check for secrets could not run'
 run_save "${REVIEW}" HELD_CLAUDE=''
 [[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: with no Claude credential to compare against, nothing is kept" || t_fail "save 4: rc=${rc}: ${out}"
 run_save "${REVIEW}" HELD_CLAUDE='sk-ant-oat01-short'
-[[ "${rc}" -ne 0 && "${kept}" == '<none>' ]] && t_pass "save 4: nor with a Claude credential that is too short once its prefix is gone" || t_fail "save 4a: rc=${rc}: ${out}"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: nor with a Claude credential that is too short once its prefix is gone" || t_fail "save 4a: rc=${rc}: ${out}"
 failing() { # <command>: a stub of it that fails, in its own directory
   mkdir -p "${TMP}/bad-$1"; printf '#!/usr/bin/env bash\nexit 2\n' >"${TMP}/bad-$1/$1"; chmod +x "${TMP}/bad-$1/$1"
 }
@@ -375,6 +375,7 @@ run_save "${REVIEW}" PATH="${TMP}/bad-grep:${PATH}"
 [[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"${cant}"* ]] && t_pass "save 4: when the shape check errs (grep exits 2), nothing is kept" || t_fail "save 4d: rc=${rc}: ${out}"
 [[ "${out}" != *rotate* ]] && t_pass "save 4: a check that could not run does not say to rotate the credential" || t_fail "save 4e: ${out}"
 # A long message with a shape at the top: grep stops at its first match, which must not read as clean.
+# Only GNU grep (CI's) stops early enough to kill a writer piped into it; BSD grep passes either way.
 run_save "eyJabcdefghijklmnopqrstuvw.eyJx"$'\n'"${REVIEW}"$'\n'"$(head -c 120000 /dev/zero | tr '\0' 'a' | fold -w 100)"
 [[ "${rc}" -ne 0 && "${kept}" == '<none>' && "${out}" == *"shaped like a credential"* ]] && t_pass "save 4: a 120 KB message with a credential's shape on its first line is not kept" || t_fail "save 4f: rc=${rc}: ${out:0:200}"
 # Spellings bigger than a pipe's buffer: the writer must not die before awk has read them all.
