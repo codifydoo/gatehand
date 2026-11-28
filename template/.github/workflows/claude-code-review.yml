@@ -385,11 +385,18 @@ jobs:
           rm -rf "$RUNNER_TEMP/verify-pr-review"
           mkdir -p "$RUNNER_TEMP/verify-pr-review"
           norm() { tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9'; }
-          # held_forms: one line per spelling of each held secret, already normalized. Every line
-          # checks its own status: errexit does not reach into the $(…) that calls this.
+          HELD_CLAUDE="${HELD_CLAUDE:-}" HELD_GITHUB_TOKEN="${HELD_GITHUB_TOKEN:-}"
+          SHAPES='sk-ant-[A-Za-z0-9_-]{8}|gh[opsur]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|-----BEGIN [A-Z ]*PRIVATE KEY|ACTIONS_(ID_TOKEN_REQUEST|RUNTIME)_TOKEN|eyJ[A-Za-z0-9_-]{20,}\.eyJ'
+          # held_forms: one line per spelling of each held secret, already normalized, without the
+          # public prefix every such secret starts with (`sk-ant-oat01-`, `ghs_`…): a window inside
+          # that would refuse any review that quotes base64 or hex of a sample token. Every line
+          # checks its own status, as errexit does not reach into the $(…) that calls this. The
+          # Claude credential must be there: the review cannot have run without it.
           held_forms() {
             local s k
-            for s in "${HELD_CLAUDE:-}" "${HELD_GITHUB_TOKEN:-}"; do
+            [[ ${#HELD_CLAUDE} -ge 16 ]] || return 1
+            for s in "${HELD_CLAUDE}" "${HELD_GITHUB_TOKEN}"; do
+              [[ "${s}" =~ ^(sk-ant-[a-z]+[0-9]*-|gh[opsur]_|github_pat_) ]] && s="${s#"${BASH_REMATCH[0]}"}"
               [[ ${#s} -ge 16 ]] || continue
               { printf '%s' "${s}" | norm && echo; } || return 1
               printf '%s' "${s}" | norm | awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' || return 1
@@ -397,24 +404,26 @@ jobs:
               # shellcheck disable=SC2018,SC2019
               { printf '%s' "${s}" | norm | tr 'a-z' 'n-za-m' && echo; } || return 1
               for k in 0 1 2; do { printf '%s' "${s:k}" | base64 | tr -d '\n' | norm && echo; } || return 1; done
-              { printf '%s' "${s}" | od -An -tx1 | tr -cd '0-9a-f' && echo; } || return 1
+              { printf '%s' "${s}" | od -An -v -tx1 | tr -cd '0-9a-f' && echo; } || return 1
             done
           }
           # leaks <file>: true when the file holds any 16 characters in a row of a held secret's
-          # spellings, or a credential's shape. Prints nothing of either.
+          # spellings, or a credential's shape; also true when the check itself fails (it fails
+          # closed: only awk's exact "clean" lets a message through). Prints nothing of either.
           leaks() {
-            local text forms hit=0
-            # A failure to build the spellings counts as a leak: this check fails closed.
+            local text forms verdict
             forms="$(held_forms)" || return 0
-            text="$(mktemp)"
-            norm <"$1" >"${text}"
-            # The spellings reach awk through a pipe from a builtin, never a file.
-            printf '%s\n' "${forms}" | awk -v tf="${text}" 'BEGIN { while ((getline l < tf) > 0) t = t l }
-              { for (i = 1; i + 15 <= length($0); i++) if (index(t, substr($0, i, 16))) { hit = 1; exit } }
-              END { exit !hit }' && hit=1
+            text="$(mktemp)" || return 0
+            norm <"$1" >"${text}" || { rm -f "${text}"; return 0; }
+            # The spellings reach awk through a pipe from a builtin, never a file, and awk reads all
+            # of them (no early exit, so the writer never meets a closed pipe).
+            verdict="$(printf '%s\n' "${forms}" | awk -v tf="${text}" 'BEGIN { while ((getline l < tf) > 0) t = t l }
+              !hit { for (i = 1; i + 15 <= length($0); i++) if (index(t, substr($0, i, 16))) { hit = 1; break } }
+              END { print (hit ? "hit" : "clean") }')" || verdict=error
             rm -f "${text}"
-            [[ "${hit}" == 1 ]] && return 0
-            grep -qE 'sk-ant-[A-Za-z0-9_-]{8}|gh[opsur]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|-----BEGIN [A-Z ]*PRIVATE KEY|ACTIONS_(ID_TOKEN_REQUEST|RUNTIME)_TOKEN|eyJ[A-Za-z0-9_-]{20,}\.eyJ' "$1"
+            [[ "${verdict}" == clean ]] || return 0
+            # Not grep -q: under pipefail its early exit can kill tr and turn a match into a miss.
+            tr -d '\r' <"$1" | grep -E "${SHAPES}" >/dev/null
           }
           if [[ -n "${EXECUTION_FILE:-}" && -s "${EXECUTION_FILE}" ]]; then
             held="$(mktemp)"
@@ -532,7 +541,7 @@ jobs:
           # carry one, and a review that does is posting a secret. Defence in depth: the boundary is
           # that the model can neither read its environment nor send anything out.
           if grep -qE 'sk-ant-[A-Za-z0-9_-]{8}|gh[opsur]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|-----BEGIN [A-Z ]*PRIVATE KEY|ACTIONS_(ID_TOKEN_REQUEST|RUNTIME)_TOKEN|eyJ[A-Za-z0-9_-]{20,}\.eyJ' "${body}"; then
-            echo "::error title=Review not posted::the review carries text shaped like a credential, so it was not posted. Read the run's artifact before trusting this PR."
+            echo "::error title=Review not posted::the review carries text shaped like a credential, so it was not posted. Read the PR before trusting it."
             exit 1
           fi
           # The token exchange. The two OIDC request values go to curl as config on stdin.

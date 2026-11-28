@@ -350,8 +350,25 @@ run_save "${REVIEW}"
   && t_pass "save 1: a clean review is kept for the post job" || t_fail "save 1: rc=${rc}, kept '${kept}': ${out}"
 run_save "${REVIEW}"$'\n'"Its first 15: ${OAUTH:13:15}"
 [[ "${rc}" -eq 0 ]] && t_pass "save 1: 15 characters of a held secret are not enough to refuse" || t_fail "save 1b: rc=${rc}: ${out}"
-run_save "${REVIEW}" HELD_CLAUDE='' HELD_GITHUB_TOKEN=''
-[[ "${rc}" -eq 0 && "${kept}" == "${REVIEW}" ]] && t_pass "save 1: no held secrets, nothing to compare" || t_fail "save 1c: rc=${rc}: ${out}"
+# No false refusals: SHAs, hex, base64 blobs, and base64 or hex of a SAMPLE token (its public prefix
+# is not part of what is compared).
+noise="$(printf '%s\n' "commit 0123456789abcdef0123456789abcdef01234567" \
+  "fixture: $(printf 'sk-ant-oat01-FAKEFAKEFAKE' | base64 | tr -d '\n') and $(printf 'sk-ant-o' | od -An -tx1)" \
+  "blob: $(head -c 450 /dev/urandom | base64 | tr -d '\n')" "hex: $(head -c 300 /dev/urandom | od -An -v -tx1 | tr -d ' \n')")"
+run_save "${REVIEW}"$'\n'"${noise}"
+[[ "${rc}" -eq 0 && "${kept}" == "${REVIEW}"$'\n'"${noise}" ]] && t_pass "save 1: a SHA, random base64 and hex, and a sample token's base64 and hex are kept" \
+  || t_fail "save 1d: rc=${rc}: ${out}"
+# The check fails closed: no Claude credential to compare against, or no way to build the spellings.
+run_save "${REVIEW}" HELD_CLAUDE=''
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' ]] && t_pass "save 4: with no Claude credential to compare against, nothing is kept" || t_fail "save 4: rc=${rc}: ${out}"
+mkdir -p "${TMP}/badbin"
+printf '#!/usr/bin/env bash\nexit 1\n' >"${TMP}/badbin/od"; chmod +x "${TMP}/badbin/od"
+run_save "${REVIEW}" PATH="${TMP}/badbin:${PATH}"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' ]] && t_pass "save 4: when a spelling cannot be built (od fails), nothing is kept" || t_fail "save 4b: rc=${rc}: ${out}"
+# Spellings bigger than a pipe's buffer: the writer must not die before awk has read them all.
+big="$(head -c 15000 /dev/urandom | base64 | tr -d '\n+/=')"
+run_save "${REVIEW}"$'\n'"leak: ${big:9000:40}" HELD_CLAUDE="${big}"
+[[ "${rc}" -ne 0 && "${kept}" == '<none>' ]] && t_pass "save 4: a leak of a ${#big}-character secret is caught too" || t_fail "save 4c: rc=${rc}: ${out:0:200}"
 rev_of() { awk '{ r = ""; for (i = length($0); i > 0; i--) r = r substr($0, i, 1); print r }' <<<"$1"; }
 spellings=(
   "plain|${OAUTH}"
@@ -368,6 +385,7 @@ spellings=(
   "the job token without its prefix|${GHTOK:4}"
   "an ANTHROPIC_API_KEY|sk-ant-api03-ZZ" # with HELD_CLAUDE set to a key below
   "a credential shape it never held|see sk-ant-abcdefgh in the env"
+  "a credential shape split by a carriage return|see sk-ant-"$'\r'"abcdefgh in the env"
 )
 for s in "${spellings[@]}"; do
   label="${s%%|*}" text="${s#*|}"
@@ -418,6 +436,10 @@ save_env="$(step_of save)"
 grep -qx '          HELD_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' <<<"${save_env}" \
   && grep -qx '          HELD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}' <<<"${save_env}" \
   && t_pass "job: the save step checks against every secret the review job holds" || t_fail "job: the save step is missing a held secret"
+save_shapes="$(sed -n "s/^          SHAPES='\\(.*\\)'\$/\\1/p" <<<"${save_env}")"
+post_shapes="$(sed -n "s/^          if grep -qE '\\(.*\\)' \"\\\${body}\"; then\$/\\1/p" <<<"${post_job}")"
+[[ -n "${save_shapes}" && "${save_shapes}" == "${post_shapes}" ]] && t_pass "job: the save step and the post job check the same credential shapes" \
+  || t_fail "job: the credential shapes differ: save '${save_shapes}' post '${post_shapes}'"
 upload_if="$(awk '/^        id: save$/ {on = 1} on && /uses: actions\/upload-artifact/ {up = 1; next} up && /^        if: / {print; exit}' <<<"${review_job}")"
 [[ "${upload_if}" != *always* && "${upload_if}" != *failure* && "${upload_if}" != *'!cancelled'* ]] \
   && t_pass "job: the upload runs only after the save step passed" || t_fail "job: the upload runs after a failed save: ${upload_if}"

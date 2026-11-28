@@ -28,7 +28,7 @@ automatic run, the PR merged into its base), plus the `review-gh` calls in the s
 `review-gh` is the run's read-only `gh`: same arguments, but only `pr view`, `pr diff`, `pr list`,
 `issue view` and `search`, and it refuses `--jq`, `--template`, `--repo` and `--web` and any argument
 that names a host. `--state`, `--sort`, `--order` and `--match` take only gh's own words, and when gh
-fails, `review-gh` says only that it failed (or that the PR or issue was not found), not gh's message.
+fails, `review-gh` says only that it failed, was not found or was rate limited, not gh's message.
 Plain `gh` is denied there. (Outside CI, where there is no `review-gh`, use `gh`.)
 There is no git, no shell, no package manager and no test runner. Those calls are denied, and
 each denial spends a turn. Don't try to run tests, linters or builds: reason from the code, and
