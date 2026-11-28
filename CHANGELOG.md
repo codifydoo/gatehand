@@ -7,9 +7,12 @@
   `--state`, `--sort`, `--order` and `--match` take only gh's own words for each verb (gh repeats a
   word it rejects in its error), free text is capped at 256 characters with no run of base64url
   characters over 64, and gh's error text stays inside `review-gh`, which reports only "gh failed",
-  "not found" or "rate limited" with the exit code. The model step sets
-  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so the shell that runs its commands has no Claude credential
-  and no Actions runtime or OIDC token; `GH_TOKEN`, the read-only token `review-gh` needs, stays. The
+  "not found" or "rate limited" with the exit code. Where bubblewrap can make a sandbox on the review runner, the model step
+  sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so the shell that runs its commands has no Claude
+  credential and no Actions runtime or OIDC token (`GH_TOKEN`, the read-only token `review-gh`
+  needs, stays). Claude Code will not start with the scrub on and no working bwrap, which is the
+  usual case in a container, so elsewhere it is set to 0 and the run says so in a notice: install
+  bubblewrap, with unprivileged user namespaces allowed, on the review runner to get it. The
   save step checks the final message before anything is uploaded, against the values of the
   review's Claude credential (`claude.auth`'s secret) and the job's `GITHUB_TOKEN` (any 16 letters and
   digits of one, ignoring case, punctuation and spacing, also reversed, rot13, base64 or hex) and

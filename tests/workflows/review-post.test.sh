@@ -442,9 +442,28 @@ grep -qx '        run: rm -f .claude/settings.json .claude/settings.local.json .
   && t_pass "job: one model step, and nothing runs regardless of the steps before it" || t_fail "job: a second model step or an always()"
 grep -q 'name: verify-pr-review' <<<"${review_job}" && t_pass "job: the review job uploads the final message" || t_fail "job: no upload of the review"
 step_of() { awk -v id="$1" '$0 == "        id: " id {on = 1; next} on && /^      - / {exit} on' <<<"${review_job}"; }
-grep -qx '          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"' <<<"$(step_of claude-review)" \
-  && t_pass "job: the model's subprocesses run with the Claude credential and runner tokens scrubbed (#1364)" \
-  || t_fail "job: the model step does not set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"
+grep -qx '          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.scrub.outputs.value }}' <<<"$(step_of claude-review)" \
+  && t_pass "job: the model step's env scrub (#1364) is what the scrub step decided" \
+  || t_fail "job: the model step does not take CLAUDE_CODE_SUBPROCESS_ENV_SCRUB from the scrub step"
+order="$(grep -oE '^        id: (drop_settings|scrub|claude-review)$' <<<"${review_job}" | sed 's/^        id: //' | tr '\n' '|')"
+[[ "${order}" == "drop_settings|scrub|claude-review|" ]] && t_pass "job: the scrub is decided right before the model step" || t_fail "job: the steps run as ${order}"
+# The scrub step's real block: on only where bwrap can make a sandbox (Claude Code will not start
+# with the scrub on and no working bwrap), off explicitly and said so elsewhere.
+extract_run_block "${WORKFLOW}" scrub >"${TMP}/scrub.sh"
+[[ -s "${TMP}/scrub.sh" ]] || t_fail "could not extract the scrub step's run block"
+BASH_BIN="$(command -v bash)"
+scrub_with() { # <bwrap exit code, or "none"> ; sets value, out
+  rm -rf "${TMP}/scrub-bin"; mkdir -p "${TMP}/scrub-bin"; : >"${TMP}/scrub-out"
+  [[ "$1" == none ]] || { printf '#!%s\nexit %s\n' "${BASH_BIN}" "$1" >"${TMP}/scrub-bin/bwrap"; chmod +x "${TMP}/scrub-bin/bwrap"; }
+  out="$(env -i PATH="${TMP}/scrub-bin" GITHUB_OUTPUT="${TMP}/scrub-out" "${BASH_BIN}" "${TMP}/scrub.sh" 2>&1)"
+  value="$(sed -n 's/^value=//p' "${TMP}/scrub-out")"
+}
+scrub_with 0
+[[ "${value}" == 1 && -z "${out}" ]] && t_pass "scrub: a bwrap that can sandbox turns the scrub on" || t_fail "scrub: working bwrap gave value='${value}': ${out}"
+scrub_with 1
+[[ "${value}" == 0 && "${out}" == *"Model shell not scrubbed"* ]] && t_pass "scrub: a bwrap that cannot sandbox turns it off, and says so" || t_fail "scrub: failing bwrap gave value='${value}': ${out}"
+scrub_with none
+[[ "${value}" == 0 && "${out}" == *"Model shell not scrubbed"* ]] && t_pass "scrub: no bwrap turns it off, and says so" || t_fail "scrub: no bwrap gave value='${value}': ${out}"
 save_env="$(step_of save)"
 grep -qx '          HELD_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' <<<"${save_env}" \
   && grep -qx '          HELD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}' <<<"${save_env}" \

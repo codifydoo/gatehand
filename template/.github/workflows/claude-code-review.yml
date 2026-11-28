@@ -291,6 +291,24 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
         run: rm -f .claude/settings.json .claude/settings.local.json .mcp.json
 
+      # The subprocess env scrub (#1364, the model step's env) needs bubblewrap: with
+      # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 and no working bwrap, Claude Code refuses to start, and
+      # in a container bwrap usually cannot make a sandbox. So the scrub is on only where bwrap can,
+      # and elsewhere it is off explicitly (a CLI whose default turned it on would not start) and the
+      # run says so. Install bubblewrap on the review runner, with unprivileged user namespaces
+      # allowed, to get it. Without it, Claude Code's own permission check is what keeps a variable
+      # or a nested command out of a review-gh argument: under a prefix rule it refuses both.
+      - name: can the model's shell be scrubbed
+        id: scrub
+        if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
+        run: |
+          if command -v bwrap >/dev/null && bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid -- true 2>/dev/null; then
+            echo "value=1" >>"$GITHUB_OUTPUT"
+          else
+            echo "value=0" >>"$GITHUB_OUTPUT"
+            echo "::notice title=Model shell not scrubbed::bubblewrap cannot make a sandbox on this runner, so the review model's shell keeps the job's environment. Install bubblewrap (with unprivileged user namespaces allowed) on the review runner to scrub it."
+          fi
+
       - name: Run Claude Code Review
         id: claude-review
         # De-dup. Skip when this PR already carries a /verify-pr review, so draft -> ready ->
@@ -302,11 +320,12 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
         uses: anthropics/claude-code-action@61a9c274fa7110a66dfafc1bbbced03833eb25fe # v1.0.269
         env:
-          # The shell that runs the model's commands gets no Claude credential and no runner token
-          # (#1364): Claude Code strips the Anthropic, cloud and Actions runtime/OIDC secrets from
-          # its subprocesses' environment. GH_TOKEN, the read-only token review-gh needs, stays.
-          # Set here, not left to the CLI's default, which differs between versions.
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+          # Where the runner can sandbox (the step above), the shell that runs the model's commands
+          # gets no Claude credential and no runner token (#1364): Claude Code strips the Anthropic,
+          # cloud and Actions runtime/OIDC secrets from its subprocesses' environment. GH_TOKEN, the
+          # read-only token review-gh needs, stays. Always set, 1 or 0, never left to the CLI's
+          # default, which differs between versions.
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ steps.scrub.outputs.value }}
         with:
           @@CLAUDE_AUTH@@
           # LOAD-BEARING for the autonomous agents. The action refuses any non-User actor not named

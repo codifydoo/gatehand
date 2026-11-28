@@ -111,8 +111,9 @@ The model never shares a job with a write-capable token, and nothing it wrote is
   `id-token` grant. The model has no tool that writes, its reads stop at the checkout, and it reaches
   `gh` only through `review-gh`, which refuses `--jq`, `--template`, `--repo` and host arguments,
   takes only gh's own words for `--state`, `--sort`, `--order` and `--match`, limits free text, keeps
-  gh's error text to itself and hides the environment from gh. The shell that runs its commands has
-  the Claude credential and the runner's tokens scrubbed from its environment. Its final message is
+  gh's error text to itself and hides the environment from gh. Where bubblewrap works on the review
+  runner, the shell that runs its commands has the Claude credential and the runner's tokens
+  scrubbed from its environment (install it there to get that). Its final message is
   the review: the job keeps it as an artifact only when it carries none of the secrets the job held
   (checked in the spellings a model can make without running code) and no text shaped like a
   credential. The `post-review` job, which runs no model and checks out nothing, posts it to the
