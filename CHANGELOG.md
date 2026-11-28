@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.6 (2026-11-28)
+
+- Workflows: the coder, fixer and review workflows use `actions/upload-artifact@v7` and
+  `actions/download-artifact@v8` instead of `@v4`, which targets Node.js 20 and now warns on every
+  run. Both run on Node.js 24, so a self-hosted runner needs version 2.327.1 or later. Every
+  artifact is still uploaded zipped and downloaded by name, so its path is unchanged. A download
+  whose digest does not match the upload now fails the job instead of warning. Installed
+  repositories need an update to get it.
+
 ## 0.12.5 (2026-11-28)
 
 - Review: a value the review model passes to `review-gh` can no longer come back to it through gh,

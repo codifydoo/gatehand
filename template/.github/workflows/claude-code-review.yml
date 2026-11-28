@@ -473,7 +473,7 @@ jobs:
             echo "::notice title=Review skipped::Claude never ran, so there is nothing to post. Nothing re-runs it on its own: dispatch the review by hand."
             echo "claude_ran=false" >>"$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name == 'workflow_dispatch' || steps.baseline.outputs.already_reviewed != 'true'
         with:
           name: verify-pr-review
@@ -501,7 +501,7 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: verify-pr-review
           path: ${{ runner.temp }}/verify-pr-review
