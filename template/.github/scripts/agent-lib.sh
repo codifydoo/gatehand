@@ -324,23 +324,75 @@ glob_to_ere() {
 # The floor: paths no agent PR may ever touch, whatever the repo's protected-paths.txt says. It is
 # the package's, not the repo's, so deleting a `!` line from that file cannot open what the agents'
 # own trust rests on: .github/ (the scripts, hooks and setup actions that run with the App token),
-# .claude/ and every instructions file Claude Code loads, and the fixer's .agents-main scratch path.
+# .claude/ and every instructions file Claude Code loads, the fixer's .agents-main scratch path, and
+# every .gitattributes, which decides how checkout writes files to disk (a working-tree-encoding line
+# could turn the protected-paths file into UTF-16 for every later run).
 AGENT_NEVER_FLOOR=('.github/**' '.claude/**' '**/CLAUDE.md' 'CLAUDE.local.md' '**/CLAUDE.local.md'
-  '**/.claude/**' '.mcp.json' '.agents-main' '.agents-main/**')
+  '**/.claude/**' '.mcp.json' '.agents-main' '.agents-main/**' '.gitattributes' '**/.gitattributes')
 # And a protected floor: the root CLAUDE.md steers every agent run and the review, so it always needs
 # a writer's agent:allow-protected (which also keeps the PR from auto-merging), whatever the file says.
 AGENT_PROTECTED_FLOOR=('CLAUDE.md')
 
-# protected_patterns: the floor, then every glob in the protected-paths file (a leading `!` dropped),
-# comments and blanks removed. never_patterns: the floor and the file's `!` lines, which
-# `agent:allow-protected` cannot unlock.
+# _protected_raw: the protected-paths file's bytes. The default file comes from the checked-out
+# commit (every enforcer checks out the default branch or the PR's base), not the working tree, so no
+# checkout conversion (eol, working-tree-encoding) changes what the enforcers read. The working tree
+# only when the file is not committed there (a scratch render) or AGENT_PROTECTED_FILE points
+# elsewhere (tests); _protected_rules validates either.
+_protected_raw() {
+  local rel='.github/agents/protected-paths.txt'
+  if [[ "${AGENT_PROTECTED_FILE}" == "${AGENT_ROOT}/${rel}" ]] \
+    && git -C "${AGENT_ROOT}" cat-file -e "HEAD:${rel}" 2>/dev/null; then
+    git -C "${AGENT_ROOT}" cat-file blob "HEAD:${rel}"
+  else
+    cat -- "${AGENT_PROTECTED_FILE}"
+  fi
+}
+
+# _protected_rules: the file's rule lines (comments, blanks, trailing whitespace and a UTF-8 BOM
+# removed, `!` kept). Exit 1, printing nothing, when the file cannot be read, holds a NUL byte or
+# invalid UTF-8, or yields no rule at all: grep reads a NUL-holding stream as binary and prints
+# nothing, which once left only the floor standing. The callers then close everything.
+_protected_rules() {
+  local tmp rules rc=1
+  tmp="$(mktemp)" || return 1
+  if ! _protected_raw >"${tmp}" 2>/dev/null; then
+    agent_log "protected paths: cannot read ${AGENT_PROTECTED_FILE}; closing every path"
+  elif (($(tr -d '\000' <"${tmp}" | wc -c) != $(wc -c <"${tmp}"))); then
+    agent_log "protected paths: ${AGENT_PROTECTED_FILE} holds a NUL byte; closing every path"
+  elif ! iconv -f UTF-8 -t UTF-8 <"${tmp}" >/dev/null 2>&1; then
+    agent_log "protected paths: ${AGENT_PROTECTED_FILE} is not valid UTF-8; closing every path"
+  else
+    rules="$(cat "${tmp}")"
+    rules="${rules#$'\xEF\xBB\xBF'}"
+    rules="$(printf '%s\n' "${rules}" | sed -e 's/[[:space:]]*$//' | grep -v -e '^#' -e '^$')"
+    if [[ -z "${rules}" ]]; then
+      agent_log "protected paths: ${AGENT_PROTECTED_FILE} has no rules; closing every path"
+    else
+      printf '%s\n' "${rules}"
+      rc=0
+    fi
+  fi
+  rm -f "${tmp}"
+  return "${rc}"
+}
+
+# protected_patterns: the floor, then every glob in the protected-paths file (a leading `!` dropped).
+# never_patterns: the floor and the file's `!` lines, which `agent:allow-protected` cannot unlock.
+# When _protected_rules refuses the file both add `**`, so every path is never-open until a person
+# fixes it: an unreadable list must not read as a short one.
 protected_patterns() {
+  local rules
   printf '%s\n' "${AGENT_NEVER_FLOOR[@]}" "${AGENT_PROTECTED_FLOOR[@]}"
-  sed -e 's/[[:space:]]*$//' -e 's/^!//' "${AGENT_PROTECTED_FILE}" | grep -v -e '^#' -e '^$'
+  if rules="$(_protected_rules)"; then printf '%s\n' "${rules}" | sed 's/^!//'; else printf '%s\n' '**'; fi
 }
 never_patterns() {
+  local rules
   printf '%s\n' "${AGENT_NEVER_FLOOR[@]}"
-  sed -e 's/[[:space:]]*$//' "${AGENT_PROTECTED_FILE}" | grep '^!' | sed 's/^!//'
+  if rules="$(_protected_rules)"; then
+    printf '%s\n' "${rules}" | sed -n 's/^!//p'
+  else
+    printf '%s\n' '**'
+  fi
 }
 
 # _matches_any <path> <pattern-function>: exit 0 when <path> matches a glob the function prints.
