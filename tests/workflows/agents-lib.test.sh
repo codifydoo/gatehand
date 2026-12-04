@@ -99,6 +99,72 @@ label="* stays inside one segment"
 check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/globs'; is_protected docs/a.md && ! is_protected docs/a/b.md"
 label="comments and blank lines are not patterns"
 check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/globs'; [[ \$(protected_patterns | grep -vxF -f <(printf '%s\n' \"\${AGENT_NEVER_FLOOR[@]}\" \"\${AGENT_PROTECTED_FLOOR[@]}\")) == 'docs/*.md' ]]"
+# .gitattributes decides how checkout writes every file, the rules file included: never open, at
+# the root or below, whatever the file says.
+for p in .gitattributes apps/web/.gitattributes; do
+  label="the floor keeps ${p} closed"
+  check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/no-bangs'; is_never '${p}'"
+done
+# A rules file the enforcers cannot read as plain UTF-8 text closes every path, never only the floor:
+# grep reads a NUL-holding stream as binary and prints nothing.
+printf 'deploy/**\n' | iconv -f UTF-8 -t UTF-16 >"${TMP}/utf16"
+printf 'deploy/**\n\000\n' >"${TMP}/nul"
+printf 'deploy/**\n\377\n' >"${TMP}/latin"
+printf '# only a comment\n\n' >"${TMP}/no-rules"
+: >"${TMP}/empty"
+for f in utf16 nul latin no-rules empty missing; do
+  label="a rules file that is ${f} closes every path"
+  check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/${f}'; exec 2>/dev/null; is_never src/app.ts && is_protected src/app.ts && is_never deploy/x"
+done
+label="a closed rules file closes the jq check too"
+check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/utf16'; exec 2>/dev/null; closed_path_res | jq -e '.never | index(\"^.*\$\")' >/dev/null"
+# What is still plain text reads as before: CRLF line ends and a UTF-8 BOM change no rule.
+printf '\357\273\277deploy/**\r\n!keys/**\r\n' >"${TMP}/bom-crlf"
+label="a BOM and CRLF line ends leave the rules intact"
+check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/bom-crlf'; is_protected deploy/x && ! is_never deploy/x && is_never keys/a && ! is_protected src/app.ts"
+# The enforcers read the committed file, not what checkout wrote: a working-tree-encoding attribute
+# that makes the checked-out copy UTF-16 changes nothing.
+os="${TMP}/object-store"
+mkdir -p "${os}/.github/agents"
+cp "${REPO_ROOT}/.github/agents/policy.json" "${os}/.github/agents/policy.json"
+printf 'deploy/**\n!keys/**\n' >"${os}/.github/agents/protected-paths.txt"
+git -C "${os}" init -q -b main
+git -C "${os}" add -A
+git -C "${os}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm rules
+# Then the attack: an attribute added after the file, so only later checkouts rewrite it.
+printf '.github/agents/protected-paths.txt working-tree-encoding=UTF-16\n' >"${os}/.gitattributes"
+git -C "${os}" add .gitattributes
+git -C "${os}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm attrs
+rm "${os}/.github/agents/protected-paths.txt"
+git -C "${os}" checkout -- .github/agents/protected-paths.txt
+label="(setup) checkout wrote the rules file as UTF-16"
+check bash -c "(( \$(tr -d '\\000' <'${os}/.github/agents/protected-paths.txt' | wc -c) < \$(wc -c <'${os}/.github/agents/protected-paths.txt') ))"
+label="the committed rules apply when the checked-out copy is UTF-16"
+check bash -c "AGENT_ROOT='${os}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; is_protected deploy/x && ! is_never deploy/x && is_never keys/a && ! is_protected src/app.ts"
+printf 'other/**\n' >"${os}/.github/agents/protected-paths.txt"
+label="an edit in the working tree is not what the enforcers read"
+check bash -c "AGENT_ROOT='${os}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; is_protected deploy/x && ! is_protected other/x"
+# With a commit checked out, a rules blob git cannot read closes every path: the working tree is
+# what checkout wrote, and a UTF-7 working-tree-encoding would pass every content check.
+nb="${TMP}/no-blob"
+mkdir -p "${nb}/.github/agents"
+cp "${REPO_ROOT}/.github/agents/policy.json" "${nb}/.github/agents/policy.json"
+git -C "${nb}" init -q -b main
+git -C "${nb}" add -A
+git -C "${nb}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm policy
+printf 'deploy/**\n' >"${nb}/.github/agents/protected-paths.txt"
+label="a committed HEAD without the rules blob closes every path, ignoring the working tree"
+check bash -c "AGENT_ROOT='${nb}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; exec 2>/dev/null; is_never src/app.ts"
+ng="${TMP}/no-git"
+mkdir -p "${ng}/.github/agents"
+cp "${REPO_ROOT}/.github/agents/policy.json" "${ng}/.github/agents/policy.json"
+printf 'deploy/**\n' >"${ng}/.github/agents/protected-paths.txt"
+label="a root git cannot open closes every path, ignoring the working tree"
+check bash -c "AGENT_ROOT='${ng}'; export GIT_CEILING_DIRECTORIES='${TMP}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; exec 2>/dev/null; is_never src/app.ts"
+label="so does git missing from PATH"
+check bash -c "AGENT_ROOT='${os}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; exec 2>/dev/null; git() { return 127; }; is_never src/app.ts"
+label="never_hits and protected_hits read the globs once and still filter"
+check test "$(printf 'src/a.ts\n.gitattributes\ndeploy/x\n' | never_hits | tr '\n' ' ')|$(printf 'src/a.ts\ndeploy/x\n' | protected_hits | tr '\n' ' ')" == ".gitattributes |deploy/x "
 label="protected_hits filters a path list"
 check test "$(printf 'apps/x.ts\n.github/x\nCLAUDE.md\n' | protected_hits | tr '\n' ' ')" == ".github/x CLAUDE.md "
 

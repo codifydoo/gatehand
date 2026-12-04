@@ -97,8 +97,9 @@ The model never shares a job with a write-capable token, and nothing it wrote is
 - **Protected paths.** Lines in `protected-paths.txt` need a writer's `agent:allow-protected` on the
   issue (one attempt only, and such a PR is never auto-merged); its `!` lines never open. Under
   that is a floor no file can lower (`AGENT_NEVER_FLOOR` in `agent-lib.sh`): `.github/`, `.claude/`,
-  every `CLAUDE.md`, `.mcp.json`. The outbox and the PR guard both enforce it, both from the default
-  branch's copy.
+  every `CLAUDE.md`, `.mcp.json`, every `.gitattributes`. The outbox and the PR guard both enforce it,
+  both from the default branch's copy, read from the commit rather than the working tree. A rules
+  file that cannot be read, holds a NUL byte or invalid UTF-8, or yields no rule closes every path.
 - **The claim is preflight's only write to contents.** With `roles.coder.parallelism` above 1,
   preflight mints a second App token with `contents: write`, held by the pick step alone, for the
   claim: a commit reachable from no branch and the ref `refs/agent-locks/issue-<n>`. Preflight's own

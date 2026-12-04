@@ -100,6 +100,9 @@ triage_one() {
     rm -f "${body}"
     return "${rc}"
   fi
+  # An unreadable rules file closes every path, and "every location closed" here would stick: the
+  # marker means never twice. So it is "cannot check", retried on the next run.
+  protected_rules_ok || { rm -f "${body}"; echo "#${n}: protected paths unreadable; could not check its locations"; return 1; }
   # Backticked, and a path holds no backtick or space (location_paths), so none renders a mention or
   # link; agent_sanitize below still rewrites the bot names that act on raw text (`@claude`, …).
   closed="$(jq -r --argjson res "$(closed_path_res)" "${JQ_ISSUE_DEFS}"'

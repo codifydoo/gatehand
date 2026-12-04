@@ -53,12 +53,15 @@ ledger_file() {
   printf '%s\n' "${out}"
 }
 
-# gate_decide <enabled> <bot-id> <tripped-at> <runs-today> <cap> <open-prs> <max-open> <ref-state>: pure.
-# <ref-state> is ok, default (dispatched on the default branch) or stale (the runner ref's copy of
-# this workflow differs from main's); see ref_state.
+# gate_decide <enabled> <bot-id> <tripped-at> <runs-today> <cap> <open-prs> <max-open> <ref-state>
+# [<rules-state>]: pure. <ref-state> is ok, default (dispatched on the default branch) or stale (the
+# runner ref's copy of this workflow differs from main's); see ref_state. <rules-state> is ok or
+# unreadable (protected_rules_ok): an unreadable rules file closes every path, so a run could only
+# end blocked, blaming its own files.
 gate_decide() {
-  local enabled="$1" bot_id="$2" tripped="$3" today="$4" cap="$5" open="$6" max_open="$7" ref="${8:-ok}"
+  local enabled="$1" bot_id="$2" tripped="$3" today="$4" cap="$5" open="$6" max_open="$7" ref="${8:-ok}" rules="${9:-ok}"
   if [[ "${enabled}" != "true" ]]; then echo "no-go:disabled (AGENTS_ENABLED is not true)"; return; fi
+  if [[ "${rules}" != ok ]]; then echo "no-go:protected-paths-unreadable (.github/agents/protected-paths.txt is not readable UTF-8 rules)"; return; fi
   if [[ "${ref}" == default ]]; then echo "no-go:wrong-ref (dispatch with --ref $(policy '.runnerRef'), never on the default branch)"; return; fi
   if [[ "${ref}" == stale ]]; then echo "no-go:runner-ref-stale (fast-forward $(policy '.runnerRef') to main)"; return; fi
   if [[ "${ref}" == unreadable ]]; then echo "no-go:ref-unreadable (could not compare the workflow on $(policy '.runnerRef') and main)"; return; fi
@@ -116,7 +119,8 @@ cmd_gate() {
     if ! open="$(gh pr list --state open --label agent:pr --limit 100 --json number --jq 'length')"; then
       decision="no-go:github-unreadable"
     else
-      decision="$(gate_decide "${AGENTS_ENABLED:-}" "${AGENT_BOT_ID:-}" "${tripped}" "${count}" "${cap}" "${open}" "${max_open}" "$(ref_state)")"
+      decision="$(gate_decide "${AGENTS_ENABLED:-}" "${AGENT_BOT_ID:-}" "${tripped}" "${count}" "${cap}" "${open}" "${max_open}" "$(ref_state)" \
+        "$(if protected_rules_ok; then echo ok; else echo unreadable; fi)")"
     fi
   fi
   if [[ "${decision}" == "go" ]]; then
