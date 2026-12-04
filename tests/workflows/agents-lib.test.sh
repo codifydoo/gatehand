@@ -114,10 +114,10 @@ printf '# only a comment\n\n' >"${TMP}/no-rules"
 : >"${TMP}/empty"
 for f in utf16 nul latin no-rules empty missing; do
   label="a rules file that is ${f} closes every path"
-  check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/${f}'; is_never src/app.ts && is_protected src/app.ts && is_never deploy/x" 2>/dev/null
+  check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/${f}'; exec 2>/dev/null; is_never src/app.ts && is_protected src/app.ts && is_never deploy/x"
 done
 label="a closed rules file closes the jq check too"
-check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/utf16'; closed_path_res | jq -e '.never | index(\"^.*\$\")' >/dev/null" 2>/dev/null
+check bash -c "source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; AGENT_PROTECTED_FILE='${TMP}/utf16'; exec 2>/dev/null; closed_path_res | jq -e '.never | index(\"^.*\$\")' >/dev/null"
 # What is still plain text reads as before: CRLF line ends and a UTF-8 BOM change no rule.
 printf '\357\273\277deploy/**\r\n!keys/**\r\n' >"${TMP}/bom-crlf"
 label="a BOM and CRLF line ends leave the rules intact"
