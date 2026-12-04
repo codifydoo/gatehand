@@ -336,16 +336,20 @@ AGENT_PROTECTED_FLOOR=('CLAUDE.md')
 # _protected_raw: the protected-paths file's bytes. The default file comes from the checked-out
 # commit (every enforcer checks out the default branch or the PR's base), not the working tree, so no
 # checkout conversion (eol, working-tree-encoding) changes what the enforcers read. The working tree
-# only when AGENT_PROTECTED_FILE points elsewhere (tests) or there is no commit at all (a scratch
-# render); when there is a HEAD, a blob git cannot read fails, never falls back to what checkout
-# wrote (a UTF-7 working-tree-encoding passes every check below and still changes every rule).
+# only when AGENT_PROTECTED_FILE points elsewhere (tests) or the repository has no commit yet (a
+# scratch render). Anything else git cannot do (a missing blob, no git, a repository it refuses)
+# fails, never falls back to what checkout wrote: a UTF-7 working-tree-encoding passes every check
+# below and still changes every rule.
 _protected_raw() {
   local rel='.github/agents/protected-paths.txt'
-  if [[ "${AGENT_PROTECTED_FILE}" == "${AGENT_ROOT}/${rel}" ]] \
-    && git -C "${AGENT_ROOT}" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    git -C "${AGENT_ROOT}" cat-file blob "HEAD:${rel}"
-  else
+  if [[ "${AGENT_PROTECTED_FILE}" != "${AGENT_ROOT}/${rel}" ]]; then
     cat -- "${AGENT_PROTECTED_FILE}"
+  elif git -C "${AGENT_ROOT}" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    git -C "${AGENT_ROOT}" cat-file blob "HEAD:${rel}"
+  elif git -C "${AGENT_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+    cat -- "${AGENT_PROTECTED_FILE}"
+  else
+    return 1
   fi
 }
 
