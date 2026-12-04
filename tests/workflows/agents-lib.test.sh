@@ -144,6 +144,19 @@ check bash -c "AGENT_ROOT='${os}'; source '${REPO_ROOT}/.github/scripts/agent-li
 printf 'other/**\n' >"${os}/.github/agents/protected-paths.txt"
 label="an edit in the working tree is not what the enforcers read"
 check bash -c "AGENT_ROOT='${os}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; is_protected deploy/x && ! is_protected other/x"
+# With a commit checked out, a rules blob git cannot read closes every path: the working tree is
+# what checkout wrote, and a UTF-7 working-tree-encoding would pass every content check.
+nb="${TMP}/no-blob"
+mkdir -p "${nb}/.github/agents"
+cp "${REPO_ROOT}/.github/agents/policy.json" "${nb}/.github/agents/policy.json"
+git -C "${nb}" init -q -b main
+git -C "${nb}" add -A
+git -C "${nb}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm policy
+printf 'deploy/**\n' >"${nb}/.github/agents/protected-paths.txt"
+label="a committed HEAD without the rules blob closes every path, ignoring the working tree"
+check bash -c "AGENT_ROOT='${nb}'; source '${REPO_ROOT}/.github/scripts/agent-lib.sh'; exec 2>/dev/null; is_never src/app.ts"
+label="never_hits and protected_hits read the globs once and still filter"
+check test "$(printf 'src/a.ts\n.gitattributes\ndeploy/x\n' | never_hits | tr '\n' ' ')|$(printf 'src/a.ts\ndeploy/x\n' | protected_hits | tr '\n' ' ')" == ".gitattributes |deploy/x "
 label="protected_hits filters a path list"
 check test "$(printf 'apps/x.ts\n.github/x\nCLAUDE.md\n' | protected_hits | tr '\n' ' ')" == ".github/x CLAUDE.md "
 

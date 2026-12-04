@@ -7,7 +7,7 @@
 # deterministic and testable without a model or the network: Gatehand's tests/workflows/agents-*.test.sh
 # source this file and drive it against a stub `gh` and throwaway git repos.
 #
-# Requires bash 4+, git, jq, and `gh` for the functions that talk to GitHub. The runner image has
+# Requires bash 4+, git, jq, iconv, and `gh` for the functions that talk to GitHub. The runner image has
 # git, curl, jq and python3; gh comes from .github/actions/install-gh.
 
 AGENT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -336,12 +336,13 @@ AGENT_PROTECTED_FLOOR=('CLAUDE.md')
 # _protected_raw: the protected-paths file's bytes. The default file comes from the checked-out
 # commit (every enforcer checks out the default branch or the PR's base), not the working tree, so no
 # checkout conversion (eol, working-tree-encoding) changes what the enforcers read. The working tree
-# only when the file is not committed there (a scratch render) or AGENT_PROTECTED_FILE points
-# elsewhere (tests); _protected_rules validates either.
+# only when AGENT_PROTECTED_FILE points elsewhere (tests) or there is no commit at all (a scratch
+# render); when there is a HEAD, a blob git cannot read fails, never falls back to what checkout
+# wrote (a UTF-7 working-tree-encoding passes every check below and still changes every rule).
 _protected_raw() {
   local rel='.github/agents/protected-paths.txt'
   if [[ "${AGENT_PROTECTED_FILE}" == "${AGENT_ROOT}/${rel}" ]] \
-    && git -C "${AGENT_ROOT}" cat-file -e "HEAD:${rel}" 2>/dev/null; then
+    && git -C "${AGENT_ROOT}" rev-parse -q --verify HEAD >/dev/null 2>&1; then
     git -C "${AGENT_ROOT}" cat-file blob "HEAD:${rel}"
   else
     cat -- "${AGENT_PROTECTED_FILE}"
@@ -376,6 +377,10 @@ _protected_rules() {
   return "${rc}"
 }
 
+# protected_rules_ok: exit 0 when the rules file reads cleanly. The gate and triage check it first,
+# so an unreadable file stops runs with that reason instead of refusing every path one by one.
+protected_rules_ok() { _protected_rules >/dev/null 2>&1; }
+
 # protected_patterns: the floor, then every glob in the protected-paths file (a leading `!` dropped).
 # never_patterns: the floor and the file's `!` lines, which `agent:allow-protected` cannot unlock.
 # When _protected_rules refuses the file both add `**`, so every path is never-open until a person
@@ -409,23 +414,24 @@ _matches_any() {
 is_protected() { _matches_any "$1" protected_patterns; }
 is_never() { _matches_any "$1" never_patterns; }
 
-# never_hits: stdin is one path per line; prints those that no label can unlock.
-never_hits() {
-  local p
+# _hits <pattern-function>: stdin is one path per line; prints those matching a glob the function
+# prints. The globs are read once, not once per path: reading the rules file is no longer cheap.
+_hits() {
+  local p g re res=()
+  while IFS= read -r g; do res+=("$(glob_to_ere "${g}")"); done < <("$1")
   while IFS= read -r p; do
     [[ -n "${p}" ]] || continue
-    if is_never "${p}"; then printf '%s\n' "${p}"; fi
+    for re in "${res[@]}"; do
+      if [[ "${p}" =~ ${re} ]]; then printf '%s\n' "${p}"; break; fi
+    done
   done
 }
 
+# never_hits: stdin is one path per line; prints those that no label can unlock.
+never_hits() { _hits never_patterns; }
+
 # protected_hits: stdin is one path per line; prints the protected ones.
-protected_hits() {
-  local p
-  while IFS= read -r p; do
-    [[ -n "${p}" ]] || continue
-    if is_protected "${p}"; then printf '%s\n' "${p}"; fi
-  done
-}
+protected_hits() { _hits protected_patterns; }
 
 # closed_path_res: {"never": [...], "protected": [...]}, the same globs as is_never and is_protected,
 # as the anchored regexes glob_to_ere makes, for a jq check that has no bash to call

@@ -186,6 +186,13 @@ COMMENT_FAILS=1 tri_case "$(withloc "$(ijson 5 Low)" .github/workflows/a.yml)"
 expect "a closed-paths comment that did not post fails the run" "$(cat "${TMP}/rc")" 1
 expect_no_call "and labels nothing" "issue edit 5"
 
+# An unreadable rules file closes every path; triage must not post a lasting closed-paths verdict.
+printf 'deploy/**\n' | iconv -f UTF-8 -t UTF-16 >"${TMP}/utf16-rules"
+AGENT_PROTECTED_FILE="${TMP}/utf16-rules" tri_case "$(withloc "$(ijson 5 Medium)" src/app.ts)"
+expect "an unreadable rules file fails the run (retried next time)" "$(cat "${TMP}/rc")" 1
+expect_no_call "without a closed-paths comment, which would never be revisited" "issue comment 5"
+expect_no_call "and labels nothing" "issue edit 5"
+
 # --- cmd_run ---------------------------------------------------------------------------------------
 stub_gh_reset_calls
 stub_gh_reset_rules

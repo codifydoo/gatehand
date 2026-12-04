@@ -72,6 +72,7 @@ expect "ref: a workflow that differs from main's is stale" "$(RUN_REF=agent-runn
 stub_gh_reset_rules
 stub_gh_on 'api repos/o/r/contents/*' '' 1 'gh: HTTP 502'
 expect "ref: an API failure is unreadable, not stale" "$(RUN_REF=agent-runner DEFAULT_BRANCH=main ref_state)" unreadable
+expect "gate: an unreadable protected-paths file stops it" "$(gate_decide true 123 '' 0 2 0 2 ok unreadable | cut -d' ' -f1)" "no-go:protected-paths-unreadable"
 expect "gate: an unreadable ref stops it" "$(gate_decide true 123 '' 0 2 0 2 unreadable | cut -d' ' -f1)" "no-go:ref-unreadable"
 expect "gate: kill switch" "$(gate_decide false 123 '' 0 2 0 2 | cut -d' ' -f1)" "no-go:disabled"
 expect "gate: unset kill switch" "$(gate_decide '' 123 '' 0 2 0 2 | cut -d' ' -f1)" "no-go:disabled"
