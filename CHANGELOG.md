@@ -11,7 +11,11 @@
     not the working tree, so no checkout conversion changes what they see;
   - a rules file that cannot be read, holds a NUL byte or invalid UTF-8, or yields no rule now
     closes every path until a person fixes it. Before, a missing file left only the floor. A UTF-8
-    BOM and CRLF line ends still read as before.
+    BOM and CRLF line ends still read as before. While it is closed, the coder and fixer gates
+    stop with `protected-paths-unreadable` and triage retries each finding on its next run instead
+    of marking it closed for good.
+  `defaults/protected-paths.txt` lists `!.gitattributes` and `!**/.gitattributes` too, for new
+  installs. The path checks read the rules once per list rather than once per path.
   Installed repositories need an update to get it.
 
 ## 0.12.6 (2026-11-28)
