@@ -128,10 +128,13 @@ os="${TMP}/object-store"
 mkdir -p "${os}/.github/agents"
 cp "${REPO_ROOT}/.github/agents/policy.json" "${os}/.github/agents/policy.json"
 printf 'deploy/**\n!keys/**\n' >"${os}/.github/agents/protected-paths.txt"
-printf '.github/agents/protected-paths.txt working-tree-encoding=UTF-16\n' >"${os}/.gitattributes"
 git -C "${os}" init -q -b main
 git -C "${os}" add -A
 git -C "${os}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm rules
+# Then the attack: an attribute added after the file, so only later checkouts rewrite it.
+printf '.github/agents/protected-paths.txt working-tree-encoding=UTF-16\n' >"${os}/.gitattributes"
+git -C "${os}" add .gitattributes
+git -C "${os}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm attrs
 rm "${os}/.github/agents/protected-paths.txt"
 git -C "${os}" checkout -- .github/agents/protected-paths.txt
 label="(setup) checkout wrote the rules file as UTF-16"
