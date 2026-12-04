@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.7 (2026-12-04)
+
+- Security (GHSA-j624-5qc8-j49j): an agent PR could change `.gitattributes` so that every later
+  checkout wrote `.github/agents/protected-paths.txt` as UTF-16. The enforcers then read the file
+  as empty and only the built-in floor still applied, so a later agent PR could change paths the
+  repository had protected. Three changes close it:
+  - every `.gitattributes`, at the root or below, joins the never-open floor;
+  - the outbox, the PR guard and the merge gate read the rules file from the checked-out commit,
+    not the working tree, so no checkout conversion changes what they see;
+  - a rules file that cannot be read, holds a NUL byte or invalid UTF-8, or yields no rule now
+    closes every path until a person fixes it. Before, a missing file left only the floor. A UTF-8
+    BOM and CRLF line ends still read as before.
+  Installed repositories need an update to get it.
+
 ## 0.12.6 (2026-11-28)
 
 - Workflows: the coder, fixer and review workflows use `actions/upload-artifact@v7` and
