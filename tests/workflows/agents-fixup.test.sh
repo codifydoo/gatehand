@@ -14,7 +14,8 @@
 #      no-attempt marker for the same run AND run attempt: "Re-run all jobs" keeps the run id, and a
 #      re-run that reached the model counts even with its first attempt's marker on the PR. A lock
 #      or marker without run_attempt (older) matches every attempt of its run.
-#   (1d) Nor when the latest removal of agent:hold, agent:blocked or agent:needs-human was by someone
+#   (1d) Nor when the latest removal of agent:hold, of agent:blocked or of agent:needs-human (each
+#      on its own, so a writer's removal of one cannot hide a triage removal of the other) was by someone
 #      without write access, or the timeline cannot be read: route dispatches no fix and preflight
 #      refuses (a triage account can remove labels). A writer's or the bot's removal lifts it.
 #   (3c) Review text and the PR description reach the task as GitHub shows them, each review piece
@@ -239,6 +240,9 @@ lift_case "$(unl agent:blocked triager)"
 expect_no_call "a triage account removed agent:blocked (the fixer's question): no ci fix" "workflow run"
 lift_case "$(unl agent:needs-human triager)"
 expect_no_call "a triage account removed agent:needs-human: no ci fix" "workflow run"
+lift_case "$(unl agent:needs-human triager),$(unl agent:blocked owner-login)"
+expect_no_call "a triage removal of agent:needs-human is not hidden by a writer's later removal of agent:blocked" "workflow run"
+expect "and the router names it" "$(grep -c 'agent:needs-human was removed by triager' "${TMP}/route.out")" 1
 lift_case FAIL
 expect_no_call "an unreadable timeline: no ci fix" "workflow run"
 lift_case "$(unl agent:hold triager),$(unl agent:hold owner-login)"

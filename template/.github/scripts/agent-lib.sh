@@ -525,9 +525,11 @@ pr_allow_protected() {
 }
 
 # stop_lifts <issue-or-pr>: from ONE read of its timeline, who last removed agent:hold, last
-# reopened it, last added agent:pr and last removed agent:blocked or agent:needs-human, as
-# `unlabeled|<login>`, `reopened|<login>`, `labeled|<login>` and `cleared|<login>` lines, only for
-# what happened (an empty login: an event with no actor). The latest is taken here, not in jq: gh
+# reopened it, last added agent:pr, last removed agent:blocked and last removed agent:needs-human, as
+# `unlabeled|<login>`, `reopened|<login>`, `labeled|<login>`, `cleared-blocked|<login>` and
+# `cleared-needs-human|<login>` lines, only for what happened (an empty login: an event with no
+# actor). Each label's removal is kept apart, so a writer's later removal of one cannot hide a triage
+# account's removal of the other. The latest is taken here, not in jq: gh
 # runs --jq once per page. Exit 1 when the timeline cannot be read. A label renamed or deleted
 # repo-wide leaves no `unlabeled` event, so that is not seen.
 stop_lifts() {
@@ -535,9 +537,9 @@ stop_lifts() {
   events="$(gh api --paginate "repos/${GH_REPO}/issues/$1/timeline?per_page=100" \
     --jq '.[] | select(.event == "reopened" or (.event == "labeled" and .label.name == "agent:pr")
         or (.event == "unlabeled" and (.label.name | IN("agent:hold", "agent:blocked", "agent:needs-human"))))
-      | "\(if .event == "unlabeled" and .label.name != "agent:hold" then "cleared" else .event end)|\(.actor.login // "")"')" \
+      | "\(if .event == "unlabeled" and .label.name != "agent:hold" then "cleared-" + (.label.name | ltrimstr("agent:")) else .event end)|\(.actor.login // "")"')" \
     || return 1
-  for kind in unlabeled reopened labeled cleared; do
+  for kind in unlabeled reopened labeled cleared-blocked cleared-needs-human; do
     grep "^${kind}|" <<<"${events}" | tail -1
   done
   return 0
@@ -567,10 +569,11 @@ stop_blockers() {
   lifts="$(stop_lifts "${n}")" || { echo "timeline unreadable"; return 0; }
   while IFS='|' read -r kind who; do
     [[ -n "${kind}" ]] || continue
-    [[ " $* " == *" ${kind} "* ]] || continue
+    [[ " $* " == *" ${kind} "* || ( "${kind}" == cleared-* && " $* " == *" cleared "* ) ]] || continue
     case "${kind}" in
       unlabeled) what="agent:hold was removed by" fix="a writer re-adds and removes it to lift the stop" ;;
-      cleared) what="agent:blocked or agent:needs-human was last removed by" fix="a writer re-adds and removes it to lift the stop" ;;
+      cleared-blocked) what="agent:blocked was removed by" fix="a writer re-adds and removes it to lift the stop" ;;
+      cleared-needs-human) what="agent:needs-human was removed by" fix="a writer re-adds and removes it to lift the stop" ;;
       reopened) what="it was reopened by" fix="a writer closes and reopens it to lift the stop" ;;
       labeled) what="agent:pr was added by" fix="a writer removes and re-adds it to lift the stop" ;;
     esac
