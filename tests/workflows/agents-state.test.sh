@@ -13,6 +13,15 @@
 #      be read): a writer's hold or close stands until a writer lifts it; agent:pr on an issue is no
 #      stop; stop_blockers refuses a kind it does not know. A named dispatch skips the rest.
 #   (1b) The gate refuses a run on the default branch, and one whose runner-ref workflow is stale.
+#   (2d) Only `<slug>[bot]` and `app/<slug>` are the bot. gh spells a Bot's comment author as the bare
+#      slug, a login a user can register, so comment reads go through gh_issue_marked, which spells
+#      the App's own comments `<slug>[bot]` from REST (user.type Bot, the same node id) and fails
+#      when REST cannot be read. A user holding the slug is looked up like anyone: its comments stay
+#      out of the task, its locks and fast-track marker count for nothing, its labels are a person's,
+#      and its hold lift or agent:allow-protected does not count.
+#   (2e) show-task posts the task file on the issue, fenced longer than any backtick run in it, with
+#      the `agent-task` marker the sanitiser skips, capped under maxCommentBytes; a failed post or an
+#      empty task never stops the run.
 #   (2c) An import whose every location is in a path the coder may not touch (a never glob, or a
 #      protected one without agent:allow-protected) is skipped by the pick; a location it cannot
 #      read, or none, counts as open, and so does any line of the list that is not one readable bullet;
@@ -136,7 +145,7 @@ issue() { # issue <n> <created> <labels-csv> <body> [locks]
   labels="$(jq -cn --arg l "$3" '$l | split(",") | map(select(. != "") | {name: .})')"
   jq -cn --argjson n "$1" --arg c "$2" --argjson labels "${labels}" --arg b "$4" --argjson k "${5:-0}" \
     '{number: $n, state: "OPEN", createdAt: $c, labels: $labels, body: $b,
-      comments: ([range(0; $k) | {author: {login: "gatehand"}, body: "<!-- agent:lock role=coder run=1 attempt=1 expires=x -->"}]
+      comments: ([range(0; $k) | {author: {login: "gatehand[bot]"}, body: "<!-- agent:lock role=coder run=1 attempt=1 expires=x -->"}]
         + [{author: {login: "outsider"}, body: "<!-- agent:lock role=coder run=9 attempt=9 expires=x -->"},
            {author: {login: "outsider"}, body: "<!-- agent:lock role=coder run=9 attempt=9 expires=x -->"}])}'
 }
@@ -175,15 +184,19 @@ labeler_case() { # labeler_case <timeline-json> <perm-of-everyone-else> [edit…
   stub_gh_json 'api repos/o/r/collaborators/owner-login/permission*' '{"permission":"admin"}'
   stub_gh_json 'api repos/o/r/collaborators/*/permission*' "{\"permission\":\"${perm}\"}"
   if [[ $# -gt 0 ]]; then stub_gh_json 'api graphql *' "$(edits "$@")"; else stub_gh_json 'api graphql *' "$(edits)"; fi
-  if [[ -n "${FT_VIEW:-}" ]]; then stub_gh_on 'issue view 8 --json author,createdAt,comments' "${FT_VIEW}"; fi
+  if [[ -n "${FT_VIEW:-}" ]]; then stub_gh_on 'issue view 8 --json number,author,createdAt,comments' "${FT_VIEW}"; fi
+  # REST says who wrote each comment: IC_1 is the App's unless FT_REST says otherwise.
+  local app_rest='[{"node_id":"IC_1","user":{"login":"gatehand[bot]","type":"Bot"}}]'
+  stub_gh_json 'api --paginate repos/o/r/issues/8/comments*' "${FT_REST:-${app_rest}}"
   if labeler_trusted 8 2>/dev/null; then echo yes; else echo no; fi
 }
-# ft_view <author> [comment-author] [comment-body]: the issue view triage_fast_tracked reads.
+# ft_view <author> [comment-author] [comment-body]: the issue view triage_fast_tracked reads. gh spells
+# a Bot's comment author as the bare slug; REST (FT_REST) says whose it is.
 FT_MARK='<!-- agent-triage:fast-track -->
 A low-severity Claude Security finding by a writer: queued for the coder agent.'
 ft_view() {
-  jq -cn --arg a "$1" --arg ca "${2:-app/gatehand}" --arg cb "${3-${FT_MARK}}" \
-    '{author: {login: $a}, createdAt: "2026-11-05T08:00:00Z", comments: [{author: {login: $ca}, body: $cb}]}'
+  jq -cn --arg a "$1" --arg ca "${2:-gatehand}" --arg cb "${3-${FT_MARK}}" \
+    '{number: 8, author: {login: $a}, createdAt: "2026-11-05T08:00:00Z", comments: [{id: "IC_1", author: {login: $ca}, body: $cb}]}'
 }
 T0=2026-11-05T10:00:00Z
 T1=2026-11-05T11:00:00Z
@@ -223,9 +236,9 @@ expect "fast track: the bot's label + its triage comment + a writer's own issue 
 expect "fast track: the triage comment written by anyone but the bot is not" \
   "$(FT_VIEW="$(ft_view owner-login outsider)" labeler_case "${BOTLABEL}" read)" no
 expect "fast track: a bot comment without the fast-track marker is not" \
-  "$(FT_VIEW="$(ft_view owner-login app/gatehand 'The coder agent picked this up.')" labeler_case "${BOTLABEL}" read)" no
+  "$(FT_VIEW="$(ft_view owner-login gatehand 'The coder agent picked this up.')" labeler_case "${BOTLABEL}" read)" no
 expect "fast track: the bot's candidate marker is not a fast track" \
-  "$(FT_VIEW="$(ft_view owner-login app/gatehand '<!-- agent-triage:candidate -->
+  "$(FT_VIEW="$(ft_view owner-login gatehand '<!-- agent-triage:candidate -->
 A high-severity Claude Security finding: marked agent:candidate.')" labeler_case "${BOTLABEL}" read)" no
 expect "fast track: an issue a read-only collaborator opened is not" \
   "$(FT_VIEW="$(ft_view outsider)" labeler_case "${BOTLABEL}" read)" no
@@ -539,6 +552,103 @@ expect "snapshot (named): the owner re-applying the label after an edit vouches 
 expect "snapshot (named): a later label by a writer does move it" \
   "$(snap_case "${T3}" "$(jq -s . <(ev labeled agent:ready outsider "${T0}") <(ev labeled agent:ready owner-login "${T2}"))" "${T1}|outsider")" yes
 
+# --- 2d. who the agent bot is -----------------------------------------------------------------------
+# gh spells a Bot's COMMENT author as the bare slug, which is a login any user account can register.
+# Only `<slug>[bot]` and `app/<slug>` are the bot; gh_issue_marked spells the App's own comments
+# `<slug>[bot]` from REST (user.type Bot, the same node id) and leaves a user's bare slug alone.
+for l in 'gatehand[bot]' 'app/gatehand'; do
+  if is_agent_bot "${l}"; then t_pass "is_agent_bot: ${l} is the bot"; else t_fail "is_agent_bot: ${l} is not the bot"; fi
+done
+if is_agent_bot gatehand; then t_fail "is_agent_bot: the bare slug passed as the bot"; else t_pass "is_agent_bot: the bare slug is not the bot"; fi
+stub_gh_reset_rules
+stub_gh_reset_calls
+AGENT_TRUST_CACHE=()
+stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"read"}'
+if actor_trusted gatehand; then t_fail "actor_trusted: a read-only user holding the bare slug was trusted"; else t_pass "actor_trusted: a user holding the bare slug is not trusted without write access"; fi
+expect_call "actor_trusted: ...its access is looked up like anyone's" "collaborators/gatehand/permission"
+IMPOSTOR='{"number":9,"comments":[
+  {"id":"IC_a","author":{"login":"gatehand"},"body":"<!-- agent:lock role=coder run=1 attempt=1 expires=x -->","createdAt":"2026-11-05T09:00:00Z"},
+  {"id":"IC_b","author":{"login":"gatehand"},"body":"<!-- agent:lock role=coder run=2 attempt=1 expires=x -->","createdAt":"2026-11-05T09:30:00Z"},
+  {"id":"IC_c","author":{"login":"owner-login"},"body":"a writer","createdAt":"2026-11-05T10:00:00Z"}]}'
+IMPOSTOR_REST='[{"node_id":"IC_a","user":{"login":"gatehand[bot]","type":"Bot"}},{"node_id":"IC_b","user":{"login":"gatehand","type":"User"}},{"node_id":"IC_c","user":{"login":"owner-login","type":"User"}}]'
+stub_gh_reset_rules
+stub_gh_json 'api --paginate repos/o/r/issues/9/comments*' "${IMPOSTOR_REST}"
+marked="$(mark_bot_comments "${IMPOSTOR}")"
+expect "marked: the App's comment is spelled <slug>[bot]" "$(jq -r '.comments[0].author.login' <<<"${marked}")" 'gatehand[bot]'
+expect "marked: a user's bare slug stays a person's" "$(jq -r '.comments[1].author.login' <<<"${marked}")" gatehand
+expect "marked: so only the App's lock counts as an attempt" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${marked}")" 1
+expect "unmarked: a bare-slug lock counts for nothing" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${IMPOSTOR}")" 0
+stub_gh_reset_calls
+marked="$(mark_bot_comments "[${IMPOSTOR}, {\"number\":10,\"comments\":[{\"id\":\"IC_d\",\"author\":{\"login\":\"owner-login\"},\"body\":\"b\"}]}]")"
+expect "marked (a list): the App's comment of #9" "$(jq -r '.[0].comments[0].author.login' <<<"${marked}")" 'gatehand[bot]'
+expect_no_call "marked (a list): an issue with no bare-slug comment is not read again" "issues/10/comments"
+stub_gh_reset_rules
+stub_gh_on 'api --paginate repos/o/r/issues/9/comments*' '' 1 'gh: HTTP 502'
+if mark_bot_comments "${IMPOSTOR}" >/dev/null 2>&1; then t_fail "marked: an unreadable REST read passed"; else t_pass "marked: an unreadable REST read fails, never counts as no lock"; fi
+stub_gh_reset_rules
+stub_gh_on 'issue view 9 --json number,state,title,body,labels,createdAt,comments' "${IMPOSTOR}"
+stub_gh_json 'api --paginate repos/o/r/issues/9/comments*' "${IMPOSTOR_REST}"
+expect "gh_issue_marked: a view comes back marked" \
+  "$(gh_issue_marked view 9 --json number,state,title,body,labels,createdAt,comments | jq -r '[.comments[].author.login] | join(",")')" 'gatehand[bot],gatehand,owner-login'
+# The task: the impostor's comments are a person's (no write access), so they stay out.
+stub_gh_reset_rules
+AGENT_TRUST_CACHE=()
+stub_gh_on 'issue view 9 --json number,title,body,labels,author,comments,createdAt' \
+  "$(jq -c '.title = "t" | .body = "b" | .labels = [] | .createdAt = "2026-11-01T00:00:00Z"
+    | .comments[0].body = "said by the App" | .comments[1].body = "said by the impostor"' <<<"${IMPOSTOR}")"
+stub_gh_json 'api --paginate repos/o/r/issues/9/comments*' "${IMPOSTOR_REST}"
+stub_gh_json 'api --paginate repos/o/r/issues/9/timeline*' "$(by owner-login)"
+stub_gh_json 'api repos/o/r/collaborators/owner-login/permission*' '{"permission":"admin"}'
+stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"read"}'
+stub_gh_json 'api graphql *' "$(edits)"
+if cmd_snapshot 9 "${TMP}/imp.md" label 2>/dev/null && grep -q 'said by the App' "${TMP}/imp.md" && ! grep -q 'said by the impostor' "${TMP}/imp.md"; then
+  t_pass "snapshot: the App's comment is in the task, the bare-slug user's is not"
+else
+  t_fail "snapshot: $(cat "${TMP}/imp.md" 2>/dev/null | tail -5)"
+fi
+expect "fast track: the marker from a user holding the bare slug is not the bot's" \
+  "$(FT_REST='[{"node_id":"IC_1","user":{"login":"gatehand","type":"User"}}]' FT_VIEW="$(ft_view owner-login)" labeler_case "${BOTLABEL}" read)" no
+expect "fast track: nor when REST cannot say whose it is" \
+  "$(FT_REST='[]' FT_VIEW="$(ft_view owner-login)" labeler_case "${BOTLABEL}" read)" no
+stub_gh_reset_rules
+stub_gh_json 'api --paginate repos/o/r/issues/8/timeline*' "$(jq -s . <(ev labeled agent:ready gatehand "${T0}") <(ev labeled agent:ready 'gatehand[bot]' "${T1}"))"
+expect "person_labels: a label by a user holding the bare slug is a person's; the App's is not" "$(person_labels 8)" "gatehand|${T0}"
+stub_gh_reset_rules
+AGENT_TRUST_CACHE=()
+stub_gh_json 'api --paginate repos/o/r/issues/8/timeline*' "$(jq -s . <(ev unlabeled agent:hold gatehand "${T0}"))"
+stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"triage"}'
+expect "stop_blockers: a hold lifted by a user holding the bare slug still stands" \
+  "$(stop_blockers 8 unlabeled)" "agent:hold was removed by gatehand, who has no write access: a writer re-adds and removes it to lift the stop"
+stub_gh_reset_rules
+stub_gh_json 'api repos/o/r/issues/8/labels*' '[{"name":"agent:allow-protected"}]'
+stub_gh_json 'api --paginate repos/o/r/issues/8/timeline*' "$(jq -s . <(ev labeled agent:allow-protected gatehand "${T0}"))"
+pr_allow_protected 8
+expect "pr_allow_protected: agent:allow-protected added by a user holding the bare slug opens nothing" "$?" 1
+
+# --- 2e. the task, shown to the person who vouched for it ---------------------------------------------
+# show-task posts task.md on the issue, fenced, with a marker the sanitiser skips. The fence is
+# longer than any backtick run in the task, the text is capped, and a failed post is not fatal.
+stub_gh_reset_rules
+stub_gh_reset_calls
+printf 'line one\n```\nfenced ```` four\n```\n' >"${TMP}/task-show.md"
+RUN_ID=4242 cmd_show_task 9 "${TMP}/task-show.md"
+body="$(stub_gh_last_body 'issue comment 9 *')"
+expect "show-task: one comment, with the agent-task marker first" "$(head -1 <<<"${body}")" "<!-- agent-task run=4242 -->"
+expect "show-task: fenced longer than the task's longest backtick run" "$(grep -c '^````` text$' <<<"${body}")" 1
+expect "show-task: the task inside, as written" "$(grep -c '^fenced ```` four$' <<<"${body}")" 1
+stub_gh_reset_calls
+: >"${TMP}/task-empty.md"
+cmd_show_task 9 "${TMP}/task-empty.md"
+expect_no_call "show-task: an empty task posts nothing" "issue comment 9"
+python3 -c 'print("x" * 70000)' >"${TMP}/task-big.md"
+stub_gh_reset_calls
+cmd_show_task 9 "${TMP}/task-big.md"
+expect "show-task: a long task is capped under maxCommentBytes" \
+  "$(( $(stub_gh_last_body 'issue comment 9 *' | wc -c) <= $(policy '.maxCommentBytes') ))" 1
+stub_gh_on 'issue comment 9 *' '' 1 'gh: HTTP 502'
+cmd_show_task 9 "${TMP}/task-show.md" 2>/dev/null
+expect "show-task: a failed post is logged, not fatal" "$?" 0
+
 # --- 3. finalize -----------------------------------------------------------------------------------
 expect "plan: pr-opened (allow-protected is one-shot)" "$(finalize_plan pr-opened '' 1 2)" "agent:pr-open|agent:in-progress,agent:allow-protected|"
 expect "plan: blocked" "$(finalize_plan blocked '' 1 2)" "agent:blocked,agent:needs-human|agent:in-progress,agent:allow-protected|blocked"
@@ -567,7 +677,7 @@ finalize_with() { # finalize_with <outcome> <attempt> [reason]
   # One second per finalize: two finalizes at the same instant would write the same row, which the
   # ledger then keeps once (agent-ledger.sh _append_row), and ledger_rows reads the newest.
   AGENT_NOW_EPOCH=$((AGENT_NOW_EPOCH + 1))
-  OUTCOME="$1" ATTEMPT="$2" REASON="${3:-}" ISSUE=7 RUN_ID=555 FINAL_DIR="${TMP}/final" \
+  OUTCOME="$1" ATTEMPT="$2" REASON="${3:-}" ISSUE=7 RUN_ID="${FIN_RUN:-555}" FINAL_DIR="${TMP}/final" \
     PR_URL=https://github.com/o/r/pull/42 PR_NUMBER=42 cmd_finalize >/dev/null 2>&1
 }
 mkdir -p "${TMP}/final"
@@ -576,11 +686,12 @@ expect_call "pr-opened: agent:pr-open replaces agent:in-progress" "issue edit 7 
 expect_no_call "pr-opened: no inbox request" "issue comment 99"
 expect "pr-opened: a ledger row was written" \
   "$(git --git-dir="${TMP}/ledger.git" show agent-ledger:runs/2026-11.jsonl | jq -r 'select(.run_id=="555") | "\(.outcome) \(.issue) \(.pr)"')" "pr-opened 7 42"
-finalize_with failed 1 "the code job ended as failure"
+# Three runs (556-558) in a row without a PR: the breaker counts each run's failure once.
+FIN_RUN=556 finalize_with failed 1 "the code job ended as failure"
 expect_call "failed with attempts left: back to agent:ready" "issue edit 7 --add-label agent:ready --remove-label agent:in-progress"
 expect_no_call "failed with attempts left: no inbox request" "issue comment 99"
 printf 'Fixing this needs scripts/runner-bootstrap.sh.\n' >"${TMP}/final/blocked.md"
-finalize_with blocked 1
+FIN_RUN=557 finalize_with blocked 1
 expect_call "blocked: agent:blocked + agent:needs-human" "issue edit 7 --add-label agent:blocked --add-label agent:needs-human --remove-label agent:in-progress"
 req="$(stub_gh_last_body 'issue comment 99 *')"
 expect "blocked: the inbox request carries the marker agent-inbox.sh looks up" \
@@ -589,7 +700,7 @@ expect "blocked: the request names its own id in the commands" "$(grep -c '/appr
 expect "blocked: the agent's note is quoted" "$(grep -c '^> Fixing this needs' <<<"${req}")" 1
 expect_call "blocked: the request is listed in the inbox body" "issue edit 99 --body-file"
 rm -f "${TMP}/final/blocked.md"
-finalize_with failed 2 "x"
+FIN_RUN=558 finalize_with failed 2 "x"
 expect_call "last attempt failed: blocked" "issue edit 7 --add-label agent:blocked --add-label agent:needs-human --remove-label agent:in-progress"
 if stub_gh_any_body "<!-- agent-req:REQ-20261105-abcd role=coder issue=7 kind=failed -->"; then
   t_pass "last attempt failed: a 'failed' request"
@@ -656,7 +767,7 @@ fj="$(CODE_STEPS[1]="${forged}"; codesteps "${forged}")"
 if pre_agent_failure "${fj}" 'implement (agent)' implement "${CODER_PRE_AGENT_STEPS[@]}" >/dev/null; then t_fail "pre-agent: a step name carrying markup must count"; else t_pass "pre-agent: a step name carrying markup counts"; fi
 
 # The issue's attempts: a lock is voided only by the BOT's no-attempt marker for the same run.
-attempts_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{comments: [
+attempts_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}[bot]" '{comments: [
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=111 attempt=1 expires=x -->\nThe coder agent picked this up"},
   {author: {login: $bot}, body: "<!-- agent:no-attempt run=111 -->\nThe run failed before the agent started"},
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=222 attempt=1 expires=x -->"},
@@ -664,7 +775,7 @@ attempts_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{comments: [
 expect "attempts: the bot's marker voids its run's lock; anyone else's voids nothing" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${attempts_json}")" 1
 # "Re-run all jobs" on run 333: its first attempt died before the model, so the re-run picked the
 # issue again as attempt 1, reached the model and failed. The first attempt's marker is not its own.
-rerun_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{state: "OPEN", body: "## Done when\nx", labels: [], comments: [
+rerun_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}[bot]" '{state: "OPEN", body: "## Done when\nx", labels: [], comments: [
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=333 attempt=1 expires=x run_attempt=1 -->"},
   {author: {login: $bot}, body: "<!-- agent:no-attempt run=333 run_attempt=1 -->"},
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=333 attempt=1 expires=x run_attempt=2 -->"},
@@ -672,8 +783,8 @@ rerun_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{state: "OPEN", body: "## Do
 expect "attempts: a re-run's lock is not voided by its first attempt's marker" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${rerun_json}")" 1
 expect "attempts: so with one attempt allowed the issue is not picked again" "$(jq -r --argjson res "$(closed_path_res)" "${JQ_ISSUE_DEFS} skip_reason(1; \$res)" <<<"${rerun_json}")" "already attempted 1 times"
 expect "attempts: a marker voids its own run attempt's lock" \
-  "$(jq -c '.comments += [{author: {login: "'"${AGENT_BOT_SLUG}"'"}, body: "<!-- agent:no-attempt run=333 run_attempt=2 -->"}]' <<<"${rerun_json}" | jq -r "${JQ_ISSUE_DEFS} locks")" 0
-old_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{comments: [
+  "$(jq -c '.comments += [{author: {login: "'"${AGENT_BOT_SLUG}"'[bot]"}, body: "<!-- agent:no-attempt run=333 run_attempt=2 -->"}]' <<<"${rerun_json}" | jq -r "${JQ_ISSUE_DEFS} locks")" 0
+old_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}[bot]" '{comments: [
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=444 attempt=1 expires=x run_attempt=2 -->"},
   {author: {login: $bot}, body: "<!-- agent:no-attempt run=444 -->"},
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=445 attempt=1 expires=x -->"},

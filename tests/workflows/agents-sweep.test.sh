@@ -22,6 +22,12 @@
 #      agent:done-pending-deploy with a marker comment, closed unmerged -> agent:blocked, still
 #      open -> untouched. A PR by anyone else, or an agent PR for another issue that a comment
 #      mentions this one on, changes nothing.
+#   (2c) A lock is acted on only when the newest `labeled` event for its label (agent:in-progress,
+#      agent:fixing) is the bot's and belongs to that lock's run: at or up to ten minutes before the
+#      lock comment. A label a triage account or a deleted account added, the bot's label for another
+#      run, no event at all or an unreadable timeline leaves it alone, with no relabel, comment, row or
+#      breaker step; so does a lock posted before the ledger window ledger_row reads (the 1st of last
+#      month), which may have a row the sweep cannot see.
 #   4. A breaker whose count reached the threshold without tripping is tripped once, with a request;
 #      a tripped or reset one is left alone.
 # ROLE and AGENT_TRUST_CACHE are read by the sourced scripts.
@@ -69,11 +75,16 @@ xpr() {
 
 # --- 1 + 2. locks ----------------------------------------------------------------------------------
 lock() { printf '<!-- agent:lock role=coder run=%s attempt=%s expires=%s -->\nThe coder agent picked this up.' "$1" "$2" "$3"; }
-comments() { # comments "<login>|<body>" ... -> the REST comments array
+comments() { # comments "<login>|<body>" ... -> the REST comments array, each posted at CAT
   local c a=()
-  for c in "$@"; do a+=("$(jq -cn --arg u "${c%%|*}" --arg b "${c#*|}" '{user: {login: $u}, body: $b}')"); done
+  for c in "$@"; do a+=("$(jq -cn --arg u "${c%%|*}" --arg b "${c#*|}" --arg t "${CAT:-2026-11-05T10:00:00Z}" '{user: {login: $u}, body: $b, created_at: $t}')"); done
   printf '%s\n' "${a[@]}" | jq -s .
 }
+# lbl <label> <login> <iso>: one `labeled` timeline event.
+lbl() { jq -cn --arg l "$1" --arg u "$2" --arg t "$3" '{event: "labeled", label: {name: $l}, actor: {login: $u}, created_at: $t}'; }
+# with_label <timeline-json> <label>: the timeline plus LABELED, by default the bot adding <label>
+# 30 seconds before the default lock comment (the run's own label); LABELED='' adds none.
+with_label() { jq -c --argjson e "[${LABELED-$(lbl "$2" 'gatehand[bot]' 2026-11-05T09:59:30Z)}]" '. + $e' <<<"$1"; }
 EXPIRED=2026-11-05T11:00:00Z
 FRESH=2026-11-05T13:00:00Z
 # lock_case <comments-json> <run-json-or-empty> [run-rc] [run-stderr]: one in-progress issue, #7.
@@ -86,7 +97,11 @@ lock_case() {
   stub_gh_on 'issue list --state open --label agent:in-progress *' '7'
   stub_gh_on 'issue view 7 --json labels *' "${HAVE:-$'agent:in-progress\nagent:allow-protected'}"
   stub_gh_on 'issue view 99 --json body *' $'intro\n<!-- agent-inbox:open:start -->\n<!-- agent-inbox:open:end -->'
-  stub_gh_json 'api --paginate repos/o/r/issues/7/timeline*' "${TIMELINE:-[]}"
+  if [[ -n "${TIMELINE_RC:-}" ]]; then
+    stub_gh_on 'api --paginate repos/o/r/issues/7/timeline*' '' 1 'gh: HTTP 502'
+  else
+    stub_gh_json 'api --paginate repos/o/r/issues/7/timeline*' "$(with_label "${TIMELINE:-[]}" agent:in-progress)"
+  fi
   stub_gh_json 'api --paginate repos/o/r/issues/7/comments*' "$1"
   if [[ -n "${2:-}" ]]; then stub_gh_json 'api repos/o/r/actions/runs/*' "$2"; else stub_gh_on 'api repos/o/r/actions/runs/*' '' "${3:-1}" "${4:-gh: HTTP 502}"; fi
   stub_gh_on 'api * repos/o/r/contents/runs/*' "${LEDGER_RUNS:-}" "${LEDGER_RC:-1}" "${LEDGER_ERR:-gh: Not Found (HTTP 404)}"
@@ -265,6 +280,7 @@ fix_case() { # fix_case <comments-json> <run-json> [ledger-runs]
   stub_gh_on 'pr view 44 --json body' '{"body":"## What\nx\n\nRefs #7"}'
   stub_gh_on 'issue view 99 --json body *' $'intro\n<!-- agent-inbox:open:start -->\n<!-- agent-inbox:open:end -->'
   stub_gh_json 'api --paginate repos/o/r/issues/44/comments*' "$1"
+  stub_gh_json 'api --paginate repos/o/r/issues/44/timeline*' "$(with_label '[]' agent:fixing)"
   # The fix job, as finalize reads it for a cancelled run: by default a person stopped it 5 minutes in.
   local person_cancel='{"jobs":[{"id":502,"name":"fix (agent)","conclusion":"cancelled","started_at":"2026-11-05T09:01:00Z","completed_at":"2026-11-05T09:06:00Z","steps":[{"name":"Set up job","started_at":"2026-11-05T09:01:00Z"}]}]}'
   local by_person='[{"annotation_level":"failure","message":"The run was canceled by @owner-login."}]'
@@ -331,6 +347,65 @@ expect_no_call "a PR on agent:hold is left out of the list" "issues/45/comments"
 HAVE='[{"name":"agent:pr"},{"name":"agent:fixing"},{"name":"agent:hold"}]' \
   fix_case "$(comments "gatehand[bot]|$(fixlock ci 1 7008 "${EXPIRED}")")" "${COMPLETED}"
 if unlocked; then t_fail "a PR put on agent:hold meanwhile was unlocked"; else t_pass "a PR put on agent:hold after the list is left alone too"; fi
+
+# --- 2c. whose label it is ----------------------------------------------------------------------------
+# The triage role can add labels. A lock is acted on only when the newest addition of its label is
+# the bot's, made for that lock's run (at or up to ten minutes before the lock comment), and only when
+# the lock is recent enough for ledger_row to see its row. Otherwise: no relabel, comment, row or
+# breaker step.
+untouched() { # untouched <what> <issue-or-pr>: no edit, no comment, no new row, no breaker step
+  expect_no_call "$1: no relabel" "issue edit $2"
+  expect_no_call "$1: no comment" "issue comment $2"
+  expect "$1: no ledger row" "$(ledger_rows | wc -l | tr -d ' ')" "${rows_before}"
+  expect "$1: no breaker step" "$(ledger_breaker)" "${breaker_before}"
+}
+snap() { rows_before="$(ledger_rows | wc -l | tr -d ' ')"; breaker_before="$(ledger_breaker)"; }
+LOCK7="$(comments "gatehand[bot]|$(lock 580 1 "${EXPIRED}")")"
+snap
+LABELED="$(lbl agent:in-progress 'gatehand[bot]' 2026-11-05T09:59:30Z),$(lbl agent:in-progress triager 2026-11-05T11:30:00Z)" \
+  lock_case "${LOCK7}" "${COMPLETED}"
+untouched "agent:in-progress added by a triage account over the bot's old lock" 7
+expect "and the sweep says why" "$(grep -c 'added by triager, not by the agent bot; left alone' "${TMP}/sweep.out")" 1
+snap
+LABELED="$(lbl agent:in-progress 'gatehand[bot]' 2026-11-05T09:59:30Z),$(lbl agent:in-progress triager 2026-11-05T09:59:50Z)" \
+  lock_case "${LOCK7}" "${COMPLETED}"
+untouched "re-added by a triage account seconds before the lock comment (only who differs)" 7
+snap
+LABELED="$(lbl agent:in-progress '' 2026-11-05T11:30:00Z)" lock_case "${LOCK7}" "${COMPLETED}"
+untouched "agent:in-progress added by a deleted account" 7
+snap
+LABELED="$(lbl agent:in-progress 'gatehand[bot]' 2026-11-05T09:40:00Z)" lock_case "${LOCK7}" "${COMPLETED}"
+untouched "the bot's label from 20 minutes before the newest lock (another run's)" 7
+snap
+LABELED="$(lbl agent:in-progress 'gatehand[bot]' 2026-11-05T10:05:00Z)" lock_case "${LOCK7}" "${COMPLETED}"
+untouched "the bot's label from after the newest lock (a run that never posted its own)" 7
+snap
+LABELED='' lock_case "${LOCK7}" "${COMPLETED}"
+untouched "no event shows who added the label" 7
+snap
+TIMELINE_RC=1 lock_case "${LOCK7}" "${COMPLETED}"
+untouched "an unreadable timeline" 7
+snap
+CAT=2026-08-01T10:00:00Z LABELED="$(lbl agent:in-progress 'gatehand[bot]' 2026-08-01T09:59:30Z)" \
+  lock_case "$(CAT=2026-08-01T10:00:00Z comments "gatehand[bot]|$(lock 581 1 2026-08-01T12:00:00Z)")" "${COMPLETED}"
+untouched "a three-month-old bot lock with its own label" 7
+expect "and the sweep says why" "$(grep -c 'before the ledger the sweep reads (from 2026-10-01T00:00:00Z); left alone' "${TMP}/sweep.out")" 1
+LABELED="$(lbl agent:in-progress 'gatehand[bot]' 2026-10-01T00:00:05Z)" \
+  lock_case "$(CAT=2026-10-01T00:00:10Z comments "gatehand[bot]|$(lock 582 1 2026-10-01T02:00:00Z)")" "${COMPLETED}"
+expect_call "control: a lock from the first second of last month is still swept" "issue edit 7 --add-label agent:ready"
+snap
+LABELED="$(lbl agent:fixing 'gatehand[bot]' 2026-11-05T09:59:30Z),$(lbl agent:fixing triager 2026-11-05T11:30:00Z)" \
+  fix_case "$(comments "gatehand[bot]|$(fixlock ci 1 7020 "${EXPIRED}")")" "${COMPLETED}"
+if unlocked; then t_fail "agent:fixing added by a triage account was unlocked"; else t_pass "agent:fixing added by a triage account over the bot's old fix lock: left alone"; fi
+expect_no_call "and no fix is retried" "workflow run"
+expect "and no ledger row" "$(ledger_rows | wc -l | tr -d ' ')" "${rows_before}"
+expect "and no breaker step" "$(ledger_breaker)" "${breaker_before}"
+snap
+LABELED="$(lbl agent:fixing 'gatehand[bot]' 2026-08-01T09:59:30Z)" \
+  fix_case "$(CAT=2026-08-01T10:00:00Z comments "gatehand[bot]|$(fixlock ci 1 7021 2026-08-01T12:00:00Z)")" "${COMPLETED}"
+if unlocked; then t_fail "a three-month-old fix lock was acted on"; else t_pass "a three-month-old bot fix lock with its own label: left alone"; fi
+expect_no_call "and no fix is retried" "workflow run"
+expect "and no ledger row" "$(ledger_rows | wc -l | tr -d ' ')" "${rows_before}"
 
 # --- 3. PRs ----------------------------------------------------------------------------------------
 pr_case() { # pr_case <timeline-json>

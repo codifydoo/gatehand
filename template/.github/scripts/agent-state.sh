@@ -138,8 +138,9 @@ cmd_gate() {
 # The jq definitions every eligibility check shares. Input: one issue from `gh issue view/list
 # --json number,state,title,body,labels,createdAt,comments`.
 # Only the bot's lock comments count as attempts; anyone who can comment could otherwise use up an
-# issue's attempts by pasting the marker. gh spells an App author `app/<slug>` or `<slug>`
-# (AGENT_BOT_SLUG comes from agent-lib.sh). A lock whose run never reached the model is voided by
+# issue's attempts by pasting the marker. The input comes through gh_issue_marked (agent-lib.sh),
+# which spells the bot's own comments `<slug>[bot]`; the bare `<slug>` gh gives a Bot's comment is a
+# login a person could hold, so it is never the bot here. A lock whose run never reached the model is voided by
 # the bot's own `<!-- agent:no-attempt run=R run_attempt=T -->` (finalize, infra_failure); a person's
 # copy of that marker voids nothing. It voids only the lock of the same run and run attempt, so a
 # re-run ("Re-run all jobs" keeps the run id) is counted apart from its first attempt; a lock or
@@ -156,7 +157,7 @@ cmd_gate() {
 JQ_ISSUE_DEFS='
   def names: [.labels[]?.name];
   def has($l): (names | index($l)) != null;
-  def by_bot: ((.author.login // "") as $a | ($a == "'"${AGENT_BOT_SLUG}"'" or $a == "app/'"${AGENT_BOT_SLUG}"'" or $a == "'"${AGENT_BOT_SLUG}"'[bot]"));
+  def by_bot: ((.author.login // "") as $a | ($a == "app/'"${AGENT_BOT_SLUG}"'" or $a == "'"${AGENT_BOT_SLUG}"'[bot]"));
   def voided: [.comments[]? | select(by_bot) | (.body // "")
     | capture("<!-- agent:no-attempt run=(?<r>[0-9A-Za-z]+)(?: run_attempt=(?<t>[0-9]+))? -->")];
   def same_attempt($a; $b): ($a // "") == "" or ($b // "") == "" or $a == $b;
@@ -329,7 +330,7 @@ labeler_trusted() {
 # whose author lacks write access, and this checks again rather than trusting the comment.
 triage_fast_tracked() {
   local issue="$1" json author created
-  json="$(gh issue view "${issue}" --json author,createdAt,comments)" || return 1
+  json="$(gh_issue_marked view "${issue}" --json number,author,createdAt,comments)" || return 1
   jq -e "${JQ_ISSUE_DEFS}"'[.comments[]? | select(by_bot and ((.body // "") | contains("<!-- agent-triage:fast-track -->")))] | length > 0' \
     <<<"${json}" >/dev/null || return 1
   author="$(jq -r '.author.login // ""' <<<"${json}")"
@@ -352,7 +353,7 @@ triage_fast_tracked() {
 #                            request widen its reach.
 cmd_snapshot() {
   local issue="$1" out="$2" since="$3" json who list="" at
-  json="$(gh issue view "${issue}" --json number,title,body,labels,author,comments,createdAt)" || return 1
+  json="$(gh_issue_marked view "${issue}" --json number,title,body,labels,author,comments,createdAt)" || return 1
   while IFS= read -r who; do
     [[ -n "${who}" ]] || continue
     if actor_trusted "${who}"; then list+="${list:+,}${who}"; fi
@@ -369,6 +370,33 @@ cmd_snapshot() {
     [[ -n "${at}" && "${at}" < "${since}" ]] && since="${at}"
     content_untouched_since "${issue}" "${since}" || return 1
   fi
+}
+
+# cmd_show_task <issue> <task-file>: the task file the coder will read, posted on the issue as one bot
+# comment, so the person who vouched for the issue can see the exact text the model gets and any gap
+# between what GitHub showed them and what it reads (agent-visible-text.py keeps only what GitHub
+# shows). Informational: a failed post is logged, never fatal. The `<!-- agent-task run=R -->`
+# marker keeps it out of the next task (agent-sanitize-input.sh). The fence is longer than any run of
+# backticks in the task, so the text cannot close it; inside it GitHub links no mention or reference.
+# Capped at maxCommentBytes; the run's agent-task artifact holds the whole file.
+cmd_show_task() {
+  local issue="$1" task="$2" body fence max
+  [[ -s "${task}" ]] || return 0
+  max="$(policy '.maxCommentBytes')"
+  if ! [[ "${max}" =~ ^[0-9]+$ ]] || ((max < 2000)); then max=2000; fi
+  fence="$(python3 -I -c 'import re, sys; print("`" * max([3] + [len(r) + 1 for r in re.findall(r"`+", sys.stdin.read())]))' <"${task}")" \
+    || { agent_log "show-task: could not read the task"; return 0; }
+  body="$(mktemp)"
+  {
+    printf '<!-- agent-task run=%s -->\n' "${RUN_ID:-local}"
+    printf '<details><summary>The task the coder agent was given, exactly as it reads it</summary>\n\n'
+    printf '%s text\n' "${fence}"
+    agent_cap $((max - 1000)) <"${task}"
+    printf '\n%s\n\n</details>\n' "${fence}"
+  } >"${body}"
+  gh issue comment "${issue}" --body-file "${body}" >/dev/null || agent_log "show-task: comment on #${issue} failed"
+  rm -f "${body}"
+  return 0
 }
 
 # explicit_ok <issue-json>: a dispatch that names an issue is the owner's choice, so only hard
@@ -522,7 +550,7 @@ claim_and_recheck() {
   [[ "${rc}" -eq 0 ]] || return "${rc}"
   # The list the pick ranked is from before the claim: another run may have taken, finished and
   # released this issue since. Read it again, and count its attempts from the fresh comments.
-  if ! json="$(gh issue view "${issue}" --json number,state,title,body,labels,createdAt,comments)"; then
+  if ! json="$(gh_issue_marked view "${issue}" --json number,state,title,body,labels,createdAt,comments)"; then
     release_claim "${issue}"
     return 2
   fi
@@ -553,7 +581,7 @@ cmd_pick() {
   [[ "$(coder_parallelism)" -gt 1 && "${ROLE}" == coder ]] && claiming=1
   if [[ -n "${want}" ]]; then
     [[ "${want}" =~ ^[0-9]+$ ]] || { agent_log "pick: '${want}' is not an issue number"; output issue ""; return 0; }
-    json="$(gh issue view "${want}" --json number,state,title,body,labels,createdAt,comments)" || return 1
+    json="$(gh_issue_marked view "${want}" --json number,state,title,body,labels,createdAt,comments)" || return 1
     why="$(explicit_ok "${json}")"
     if [[ -n "${why}" ]]; then
       agent_log "pick: #${want} cannot be taken: ${why}"
@@ -577,7 +605,7 @@ cmd_pick() {
     fi
     n="${want}"
   else
-    json="$(gh issue list --state open --label agent:ready --limit 100 \
+    json="$(gh_issue_marked list --state open --label agent:ready --limit 100 \
       --json number,state,title,body,labels,createdAt,comments)" || return 1
     # Candidates in pick order; the first that no merged PR already references and whose label
     # came from a trusted hand wins. A merged PR naming the issue usually means it is fixed on main
@@ -669,7 +697,7 @@ kick_slots() {
   # The issues the pick could take: its own skip rules (held or locked, no acceptance section,
   # every location closed to an agent, attempts used up, …), so a queue of issues it would skip starts no runs. The trust and merged-PR
   # checks need more calls per issue and stay the pick's.
-  ready="$(gh issue list --state open --label agent:ready --limit 100 \
+  ready="$(gh_issue_marked list --state open --label agent:ready --limit 100 \
     --json number,state,title,body,labels,createdAt,comments)" \
     || { agent_log "kick: could not list agent:ready issues"; return 1; }
   ready="$(jq -r --argjson max "$(policy '.roles.coder.maxAttemptsPerIssue')" --argjson res "$(closed_path_res)" "${JQ_ISSUE_DEFS}"'
@@ -1390,7 +1418,7 @@ cmd_finalize() {
     agent_log "finalize: the run never reached the model; no breaker step"
   else
     # The key is this finalize's (its row's ended_at), the same on every retry of the write.
-    tripped="$(bash "${SCRIPT_DIR}/agent-ledger.sh" breaker-record "${ROLE}" "${outcome}" "${RUN_ID:-local}" \
+    tripped="$(bash "${SCRIPT_DIR}/agent-ledger.sh" breaker-record "${ROLE}" "${outcome}" "${RUN_ID:-local}${ra:+.${ra}}" \
       "${RUN_ID:-local}:${ra}:$(jq -r .ended_at <<<"${row}")")" \
       || agent_log "finalize: breaker update failed"
   fi
@@ -1421,9 +1449,10 @@ main() {
     pick) cmd_pick "$@" ;;
     lock) cmd_lock "$@" ;;
     snapshot) cmd_snapshot "$@" ;;
+    show-task) cmd_show_task "$@" ;;
     finalize) cmd_finalize ;;
     kick) cmd_kick ;;
-    *) agent_log "usage: agent-state.sh gate|pick|lock|snapshot|finalize|kick"; return 2 ;;
+    *) agent_log "usage: agent-state.sh gate|pick|lock|snapshot|show-task|finalize|kick"; return 2 ;;
   esac
 }
 

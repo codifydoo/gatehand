@@ -1502,7 +1502,8 @@ def fixer_refusal(d, pr):
     labels = pr_labels(pr)
     types = d["policy"].get("branchTypes") or []
     head = (pr.get("head") or {}).get("ref") or ""
-    if (pr.get("user") or {}).get("login") not in (slug, "app/" + slug, slug + "[bot]"):
+    # Never the bare slug: a user account can hold that login (agent-lib.sh is_agent_bot).
+    if (pr.get("user") or {}).get("login") not in ("app/" + slug, slug + "[bot]"):
         return "it is not the agent bot's PR"
     if pr.get("draft"):
         return "it is a draft"

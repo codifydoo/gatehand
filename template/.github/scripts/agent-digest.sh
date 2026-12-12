@@ -166,7 +166,7 @@ section_waiting() {
     [[ -n "${l}" ]] && lines+=("${l}")
   fi
 
-  if ! dpd="$(gh issue list --state open --label agent:done-pending-deploy --limit 100 --json number,title,comments)"; then
+  if ! dpd="$(gh_issue_marked list --state open --label agent:done-pending-deploy --limit 100 --json number,title,comments)"; then
     lines+=("- Could not list the \`agent:done-pending-deploy\` issues.")
     rc=1
   else
@@ -176,7 +176,7 @@ section_waiting() {
       title="$(jq -r "${JQ_CELL}"' .title | cell' <<<"${row}")"
       # The PR is the one in the agent bot's last `agent-merged` note on the issue.
       pr="$(jq -r --arg b "$(policy '.botLogin')" '($b | rtrimstr("[bot]")) as $s
-        | [.comments[] | select(.author.login as $a | $a == $s or $a == "app/\($s)" or $a == "\($s)[bot]")
+        | [.comments[] | select(.author.login as $a | $a == "app/\($s)" or $a == "\($s)[bot]")
            | (.body // "") | capture("<!-- agent-merged pr=(?<pr>[0-9]+) -->") | .pr] | last // empty' <<<"${row}")"
       # A repo that knows when a merge is live (a deploy record) says so in its own line:
       # agent_hook_digest_done_pending <issue> <title> <pr or empty> <issue-json>, when

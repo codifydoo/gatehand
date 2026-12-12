@@ -11,6 +11,8 @@
 #      tripped it but lost the race does not report the trip; a row already on the tip is not
 #      written twice; a breaker step repeated with the same key (its push landed but reported an
 #      error) is not counted twice, and says "tripped" again when it was the one that tripped it.
+#   6. A run's failure is counted once per role whatever its key (recent_runs): a re-run, spelled
+#      `<run>.<attempt>`, counts apart, and `local` is never deduped.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -139,6 +141,20 @@ bash "${LEDGER}" breaker-record coder pr-opened x5 key-e >/dev/null
 bash "${LEDGER}" breaker-record coder failed x6 key-f >/dev/null
 bash "${LEDGER}" breaker-record coder pr-opened x5 key-e >/dev/null
 expect "a success retried after another run's failure does not wipe that failure" "$(show state/breaker.json | jq -r .coder.consecutive)" 1
+# One run fails once: a second failure step for the same run, under another key (its finalize and the
+# sweep both recording it, or a forged re-queue of its old lock), is not counted. A re-run is
+# `<run>.<attempt>` and counts apart; `local` (no run id) is never deduped.
+bash "${LEDGER}" breaker-reset coder >/dev/null
+bash "${LEDGER}" breaker-record coder failed 900.1 "900:1:t1" >/dev/null
+bash "${LEDGER}" breaker-record coder failed 900.1 "sweep:900:1:t2" >/dev/null
+expect "the same run's failure under a second key counts once" "$(show state/breaker.json | jq -r .coder.consecutive)" 1
+bash "${LEDGER}" breaker-record coder failed 900.2 "900:2:t3" >/dev/null
+expect "its re-run (run attempt 2) counts apart" "$(show state/breaker.json | jq -r .coder.consecutive)" 2
+bash "${LEDGER}" breaker-record coder failed local >/dev/null
+bash "${LEDGER}" breaker-record coder failed local >/dev/null
+expect "local runs are never deduped" "$(show state/breaker.json | jq -r .coder.consecutive)" 4
+bash "${LEDGER}" breaker-record fixer failed 900.1 >/dev/null
+expect "the dedupe is per role" "$(show state/breaker.json | jq -r .fixer.consecutive)" 1
 row='{"role":"coder","outcome":"pr-opened","run_id":"dup"}'
 bash "${LEDGER}" append "${row}" >/dev/null
 bash "${LEDGER}" append "${row}" >/dev/null

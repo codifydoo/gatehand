@@ -74,7 +74,7 @@ pr_blockers() {
   jq -r --arg slug "${AGENT_BOT_SLUG}" --arg base "$(policy '.baseBranch')" '
     def has($l): ([.labels[]?.name] | index($l)) != null;
     (if .state != "OPEN" then "not open" else empty end),
-    (if ((.author.login // "") | IN($slug, "app/" + $slug, $slug + "[bot]")) then empty else "not the agent bot'"'"'s PR" end),
+    (if ((.author.login // "") | IN("app/" + $slug, $slug + "[bot]")) then empty else "not the agent bot'"'"'s PR" end),
     (if has("agent:pr") then empty else "no agent:pr label" end),
     (if .isDraft then "a draft" else empty end),
     (if .isCrossRepository then "from a fork" else empty end),

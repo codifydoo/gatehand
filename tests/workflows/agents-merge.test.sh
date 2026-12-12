@@ -167,6 +167,7 @@ not_merged "AGENT_AUTO_MERGE anything but 'true' is a dry run too" "would merge 
 not_merged "the kill switch" "AGENTS_ENABLED is not true" ENABLED=false
 not_merged "a tripped breaker" "the coder breaker is tripped" BREAKER='{"coder":{"tripped_at":"2026-11-05T09:00:00Z"}}' BREAKER_RC=0
 not_merged "a person's PR" "not the agent bot's PR" AUTHOR=owner-login
+not_merged "a PR by a user holding the bot's bare slug" "not the agent bot's PR" AUTHOR=gatehand
 # No required checks configured (the package default) must never mean "nothing to wait for".
 jq '.requiredChecks = []' "${REPO_ROOT}/.github/agents/policy.json" >"${TMP}/policy-nochecks.json"
 not_merged "no requiredChecks: never merged on the review alone" "policy.json requiredChecks is empty" AGENT_POLICY="${TMP}/policy-nochecks.json"

@@ -399,7 +399,7 @@ update_pr_body() {
 
 cmd_publish_fix() {
   local outbox="${OUTBOX:?}" final="${FINAL_DIR:?}" pr="${PR:?}" branch="${BRANCH:?}" head="${HEAD_SHA:?}" issue="${ISSUE:?}"
-  local url remote_head allow=0 max_body body err base pr_state st draft labels l a described
+  local url remote_head allow=0 max_body body err base pr_state st draft labels l a described stop
   mkdir -p "${final}"
   if [[ "${CODE_RESULT:-}" != "success" ]]; then finish failed "the fix job ended as ${CODE_RESULT:-unknown}"; return 0; fi
   if [[ ! -d "${outbox}" ]]; then finish failed "no outbox artifact"; return 0; fi
@@ -432,6 +432,10 @@ cmd_publish_fix() {
   for l in agent:hold agent:blocked agent:needs-human; do
     if [[ ",${labels}," == *",${l},"* ]]; then finish refused "stopped: #${pr} is labelled ${l}; nothing was pushed"; return 0; fi
   done
+  # A label that is gone counts only when a writer or the bot took it off: a triage account can remove
+  # labels without write access (stop_blockers; preflight asked the same before the fix ran).
+  stop="$(stop_blockers "${pr}" unlabeled cleared)"
+  if [[ -n "${stop}" ]]; then finish refused "stopped: on #${pr}, $(head -1 <<<"${stop}"); nothing was pushed"; return 0; fi
   if ! git bundle verify -q "${outbox}/agent.bundle" >/dev/null 2>&1; then finish refused "the bundle does not verify"; return 0; fi
   if ! git fetch -q "${outbox}/agent.bundle" "+refs/heads/agent-work:refs/agent/work" 2>/dev/null; then
     finish refused "the bundle has no agent-work branch"
