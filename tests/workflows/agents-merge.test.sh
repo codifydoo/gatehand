@@ -11,7 +11,12 @@
 #     paginated array as two pages, so the latest is pinned across a page break;
 #   - each required check, and `agent pr guard`, must be `success` in its LATEST run on the head;
 #   - the newest trusted review must say Approve, be newer than the head's push, have been written by
-#     a review job that started after it, and no review may still be running;
+#     a review job that started after it, and no review may still be running; the review bot's must
+#     name the head SHA on the line under the marker (an Approve of the head before a fast-forward,
+#     or one naming no head, is stale);
+#   - the checks and the head's push time come from THIS PR's check suites on the head (head_branch
+#     its head ref or refs/pull/N/head): another PR whose head is the same commit (#44 fast-forwarded
+#     to a commit another agent PR pushed earlier) lends neither its runs nor its earlier push time;
 #   - no protected path and no policy.humanPaths path;
 #   - the head contains main's current tip, read live, so a second PR in one run is behind once the
 #     first has merged; except a head the gate's own update made, which merges behind main (one
@@ -61,8 +66,11 @@ prjson() { # prjson [pr] [head]
      reviews: ($ENV.REVIEWS // "[]" | fromjson),
      body: ($ENV.PR_BODY // "## What\nx\n\nRefs #7\n\n<!-- agent-run:coder run=900 issue=7 -->")}'
 }
-checks() { # every required check and the guard, success; CHECK_OVERRIDE="<name>|<status>|<conclusion>" adds a later run
-  local name i=100 rows=()
+checks() { # checks <suite-id>: every required check and the guard, success, in that check suite;
+  # CHECK_OVERRIDE="<name>|<status>|<conclusion>" adds a later run; CHECK_EXTRA a raw one (suite-less
+  # runs get the same suite); OTHER_PR_CHECKS=1 moves them all to another PR's suite (7777).
+  local name i=100 rows=() sid="$1"
+  [[ -z "${OTHER_PR_CHECKS:-}" ]] || sid=7777
   while IFS= read -r name; do
     i=$((i + 1))
     rows+=("$(jq -cn --argjson id "${i}" --arg n "${name}" '{id: $id, name: $n, status: "completed", conclusion: "success", app: {slug: "github-actions"}}')")
@@ -72,7 +80,22 @@ checks() { # every required check and the guard, success; CHECK_OVERRIDE="<name>
     rows+=("$(jq -cn --arg n "${n}" --arg s "${s}" --arg c "${c}" --arg a "${a:-github-actions}" '{id: 999, name: $n, status: $s, conclusion: (if $c == "" then null else $c end), app: {slug: $a}}')")
   fi
   if [[ -n "${CHECK_EXTRA:-}" ]]; then rows+=("${CHECK_EXTRA}"); fi
-  printf '%s\n' "${rows[@]}" | jq -s '{check_runs: .}'
+  if [[ -n "${CHECK_OTHER_PR:-}" ]]; then rows+=("$(jq -c '.check_suite = {id: 7777}' <<<"${CHECK_OTHER_PR}")"); fi
+  printf '%s\n' "${rows[@]}" | jq -s --argjson sid "${sid}" '{check_runs: map(.check_suite //= {id: $sid})}'
+}
+# suites <pr>: the head's check suites: this PR's (head_branch its head ref, or SUITE_BRANCH), created
+# at PUSHED unless NO_SUITE, and another PR's (7777, on fix/agent-other, at OTHER_SUITE_AT).
+suites() {
+  jq -cn --argjson n "$1" --arg b "${SUITE_BRANCH:-fix/agent-x$1}" --arg t "${PUSHED}" --arg o "${OTHER_SUITE_AT:-2026-11-05T09:00:00Z}" '
+    {check_suites: ((if env.NO_SUITE == "1" then [] else [{id: (5000 + $n), head_branch: $b, created_at: $t, app: {slug: "github-actions"}}] end)
+      + [{id: 7777, head_branch: "fix/agent-other", created_at: $o, app: {slug: "github-actions"}}])}'
+}
+# review_text <head>: the review as the post-review job leaves a claude[bot] one: the head its job
+# checked out (REVIEW_SHA, default <head>; "none" for no line) on the line under the marker.
+review_text() {
+  local b="${REVIEW_BODY:-${REVIEW_OK}}" h="${REVIEW_SHA:-$1}"
+  if [[ "${REVIEWER:-claude[bot]}" != "claude[bot]" || "${h}" == none ]]; then printf '%s' "${b}"; return; fi
+  printf '%s\n<!-- verify-pr-head sha=%s -->\n%s' "${b%%$'\n'*}" "${h}" "${b#*$'\n'}"
 }
 REVIEW_OK=$'<!-- verify-pr-review -->\n\n### Blocking problems\nNone.\n\n### Verdict\nApprove'
 # A timeline event: tl_event <event> <label or ""> <actor or "" for a deleted account>.
@@ -89,11 +112,15 @@ stub_pr() {
   stub_gh_on "pr view ${pr} --json mergeCommit *" 'mmmmmmm'
   stub_gh_on "pr view ${pr} --json *" "$(prjson "${pr}" "${head}")"
   stub_gh_json "api --paginate repos/o/r/issues/${pr}/comments*" \
-    "$(jq -cn --argjson id "${cid}" --arg b "${REVIEW_BODY:-${REVIEW_OK}}" --arg u "${REVIEWER:-claude[bot]}" --arg t "${REVIEW_AT:-2026-11-05T10:30:00Z}" --arg e "${REVIEW_EDITED:-}" \
+    "$(jq -cn --argjson id "${cid}" --arg b "$(review_text "${head}")" --arg u "${REVIEWER:-claude[bot]}" --arg t "${REVIEW_AT:-2026-11-05T10:30:00Z}" --arg e "${REVIEW_EDITED:-}" \
       --argjson bot "${BOT_COMMENTS:-[]}" '
       [{id: $id, user: {login: $u}, created_at: $t, updated_at: (if $e == "" then $t else $e end), body: $b}]
       + ($bot | map({id: 1, user: {login: "gatehand[bot]"}, created_at: ($ENV.BOT_AT // "2026-11-05T09:10:00Z"), updated_at: ($ENV.BOT_AT // "2026-11-05T09:10:00Z"), body: .}))')"
-  stub_gh_json "api repos/o/r/issues/comments/${cid} *" "$(jq -cn --arg b "${REVIEW_BODY:-${REVIEW_OK}}" '{body: $b}')"
+  stub_gh_json "api repos/o/r/issues/comments/${cid} *" "$(jq -cn --arg b "$(review_text "${head}")" '{body: $b}')"
+  if [[ -n "${CHECKS_FAIL:-}" ]]; then stub_gh_on "api --paginate repos/o/r/commits/${head}/check-runs?per_page=100&filter=all *" '' 1 'gh: HTTP 502'; fi
+  stub_gh_json "api --paginate repos/o/r/commits/${head}/check-runs?per_page=100&filter=all *" "$(checks $((5000 + pr)))"
+  if [[ -n "${SUITES_FAIL:-}" ]]; then stub_gh_on "api --paginate repos/o/r/commits/${head}/check-suites*" '' 1 'gh: HTTP 502'; fi
+  stub_gh_json "api --paginate repos/o/r/commits/${head}/check-suites*" "$(suites "${pr}")"
   stub_gh_json "api --paginate repos/o/r/pulls/${pr}/files*" "$(jq -cn --arg f "${FILES:-cli/table.go}" --arg p "${RENAMED_FROM:-}" \
     '$f | split(",") | map({filename: .}) | if $p == "" then . else .[0].previous_filename = $p end')"
   if [[ -n "${COMPARE_FAIL:-}" ]]; then stub_gh_on "api repos/o/r/compare/main...${head} *" '' 1 'gh: HTTP 502'; fi
@@ -112,9 +139,6 @@ green() {
   stub_gh_on 'pr list --state open --label agent:pr *' "${PR_LIST:-44}"
   if [[ -n "${EXTRA_STUBS:-}" ]]; then "${EXTRA_STUBS}"; fi
   stub_pr 44 "${HEAD}"
-  if [[ -n "${CHECKS_FAIL:-}" ]]; then stub_gh_on 'api --paginate repos/o/r/commits/*/check-runs*' '' 1 'gh: HTTP 502'; fi
-  stub_gh_json 'api --paginate repos/o/r/commits/*/check-runs*' "$(checks)"
-  stub_gh_json 'api repos/o/r/commits/*/check-suites*' "{\"check_suites\":[{\"created_at\":\"${PUSHED}\"}]}"
   stub_gh_json 'api --paginate repos/o/r/actions/workflows/claude-code-review.yml/runs*' \
     "$(jq -cn --arg s "${REVIEW_RUN_STATUS:-completed}" '{workflow_runs: [
       {id: 70, display_title: "Claude review of PR #44", created_at: "2026-11-05T10:20:00Z", status: $s},
@@ -130,7 +154,7 @@ green() {
   stub_gh_on 'issue view 99 --json body *' $'intro\n<!-- agent-inbox:open:start -->\n<!-- agent-inbox:open:end -->'
   stub_gh_on 'label list *' "${labels_all}"
   if [[ -n "${FORCED_AT:-}" ]]; then
-    stub_gh_json 'api graphql *' "$(jq -cn --arg t "${FORCED_AT}" --arg o "${HEAD}" '{data: {repository: {pullRequest: {timelineItems: {nodes: [{createdAt: $t, afterCommit: {oid: $o}}]}}}}}')"
+    stub_gh_json 'api graphql *' "$(jq -cn --arg t "${FORCED_AT}" --arg o "${FORCED_TO:-${HEAD}}" '{data: {repository: {pullRequest: {timelineItems: {nodes: [{createdAt: $t, afterCommit: {oid: $o}}]}}}}}')"
   fi
   if [[ -n "${MERGE_FAILS:-}" ]]; then stub_gh_on 'pr merge 44 *' '' 1 'GraphQL: Base branch was modified'; fi
   if [[ -n "${COMMENT_FAIL:-}" ]]; then stub_gh_on 'issue comment 44 *' '' 1 'gh: HTTP 502'; fi
@@ -178,6 +202,34 @@ not_merged "a draft" "a draft" DRAFT=true
 not_merged "a closed PR" "not open" STATE=CLOSED
 not_merged "a PR from a fork" "from a fork" FORK=true
 not_merged "check runs that cannot be read" "check runs unreadable" CHECKS_FAIL=1
+# Two agent PRs share a commit: B pushed c1..c2 (its suite, 7777, on fix/agent-other at 09:00), and
+# A (#44), approved at c1, is fast-forwarded to c2. B's CI, B's guard and B's push time are not A's,
+# and A's Approve names c1: a commit's history elsewhere says nothing about this PR.
+C1=1111111111111111111111111111111111111111
+not_merged "an Approve of the head before a fast-forward is stale" "the newest review is of ${C1:0:9}, not the head" REVIEW_SHA="${C1}"
+not_merged "a review-bot review that names no head is stale" "the newest review does not say which head it saw" REVIEW_SHA=none
+not_merged "before this PR's own suite exists, the other PR's push time does not date the head" "no check suite of this PR is on the head yet" NO_SUITE=1
+not_merged "the head is dated by this PR's own suite, not the earlier one of the other PR" "is not newer than the head (2026-11-05T10:45:00Z)" PUSHED=2026-11-05T10:45:00Z
+not_merged "the other PR's guard and CI on the shared head are not this PR's" "check 'agent pr guard' is missing" OTHER_PR_CHECKS=1
+not_merged "a failed run in the other PR's suite does not block, a missing one here does" "check 'lint' is missing" CHECKS_DROP=lint CHECK_OTHER_PR='{"id":2000,"name":"lint","status":"completed","conclusion":"success","app":{"slug":"github-actions"}}'
+not_merged "check suites that cannot be read" "check runs unreadable" SUITES_FAIL=1
+# A writer's Approve names no head: a person force-pushed the branch away (10:20) after its first
+# suite, the writer approved that, and a push brought the old head back with no suite yet.
+not_merged "a writer's Approve before the head came back after a force-push away" "no check suite of this PR is on the head yet" \
+  REVIEWER=owner-login FORCED_AT=2026-11-05T10:20:00Z FORCED_TO=2222222222222222222222222222222222222222
+( export SUITES_FAIL=1; green )
+if grep -Fq "the head's push time is unreadable" "${TMP}/run.out"; then t_pass "unreadable suites leave the head undated"; else t_fail "unreadable suites dated the head: $(cat "${TMP}/run.out")"; fi
+( export CHECK_OTHER_PR='{"id":2000,"name":"lint","status":"completed","conclusion":"failure","app":{"slug":"github-actions"}}'; green )
+if merged; then t_pass "a failed run in another PR's suite on the same head does not block this PR"; else t_fail "another PR's failed run blocked: $(cat "${TMP}/run.out")"; fi
+( export SUITE_BRANCH=refs/pull/44/head; green )
+if merged; then t_pass "a suite tagged refs/pull/44/head is this PR's"; else t_fail "a refs/pull/44/head suite did not count: $(cat "${TMP}/run.out")"; fi
+( export SUITE_BRANCH=refs/pull/45/head; green )
+if merged; then t_fail "a suite tagged refs/pull/45/head counted for #44"; else t_pass "a suite tagged refs/pull/45/head is not #44's"; fi
+# What a stale review leads to on a head the agents asked a review of: the gate asks again.
+( export REVIEW_SHA="${C1}" BOT_COMMENTS="[\"<!-- agent-review-dispatched sha=${HEAD} -->\"]"; green )
+if merged; then t_fail "a review of another head merged on a head the agents asked a review of"
+elif stub_gh_calls | grep -q '^workflow run Claude Code Review -f pr=44'; then t_pass "a review of another head is stale: the gate asks for the head's review again"
+else t_fail "a stale review of another head did not lead to a fresh review: $(cat "${TMP}/run.out")"; fi
 not_merged "not against main" "not against main" BASE=release
 not_merged "not mergeable" "mergeable is CONFLICTING" MERGEABLE=CONFLICTING
 for l in agent:hold agent:blocked agent:needs-human agent:fixing agent:allow-protected; do

@@ -5,7 +5,9 @@
 #   1. The router fixes only the bot's own agent PRs, and only for a CI run on the PR's CURRENT head,
 #      a Claude review newer than that head that says Request changes, or a writer's
 #      changes_requested on that head. A review comment anyone else wrote, or a reader's review,
-#      steers nothing. Fixes are dispatched on the runner ref, never the default branch.
+#      steers nothing. Fixes are dispatched on the runner ref, never the default branch. The review
+#      bot's review counts only for the head SHA under its marker, and the head is dated by #44's own
+#      check suites, never another branch's earlier one on the same commit (none yet: stale).
 #   2. After CI goes green on a head the FIXER pushed, a fresh review is dispatched once for that
 #      head; a head the fixer did not push gets none (the PR's first head was reviewed on open).
 #   3. Preflight re-checks that the reason is still current, counts the bot's fix locks against the
@@ -86,7 +88,10 @@ base_rules() { # base_rules <pr-json> <comments-json>
   if [[ -n "${PR_LABELS_FAIL:-}" ]]; then stub_gh_on 'api repos/o/r/issues/44/labels*' '' 1 'gh: HTTP 502'; fi
   stub_gh_json 'api repos/o/r/issues/44/labels*' "$(jq -c '.labels' <<<"$1")"
   stub_gh_json 'api --paginate repos/o/r/issues/44/comments*' "$2"
-  stub_gh_json 'api repos/o/r/commits/*/check-suites*' "{\"check_suites\":[{\"created_at\":\"${PUSHED}\"},{\"created_at\":\"2026-11-05T10:05:00Z\"}]}"
+  # The head's suites: two of #44's branch (the first at PUSHED) and one of another branch, earlier,
+  # whose time is not #44's (OTHER_SUITE_AT).
+  stub_gh_json 'api --paginate repos/o/r/commits/*/check-suites*' "$(jq -cn --arg t "${PUSHED}" --arg o "${OTHER_SUITE_AT:-2026-11-05T09:00:00Z}" --arg b "${SUITE_BRANCH:-fix/agent-cli-nil-table}" \
+    '{check_suites: [{id: 1, head_branch: $b, created_at: $t}, {id: 2, head_branch: $b, created_at: ($ENV.SUITE2_AT // "2026-11-05T10:05:00Z")}, {id: 3, head_branch: "fix/agent-other", created_at: $o}]}')"
   if [[ -n "${PERM_FAIL:-}" ]]; then stub_gh_on 'api repos/o/r/collaborators/owner-login/permission*' '' 1 'gh: HTTP 502'; fi
   stub_gh_json 'api repos/o/r/collaborators/owner-login/permission*' '{"permission":"admin"}'
   stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"read"}'
@@ -113,8 +118,11 @@ pr_label_added() {
 }
 pr_label_removed() { stub_gh_calls | grep -Fxq "api -X DELETE repos/o/r/issues/44/labels/$(jq -rn --arg l "$1" '$l | @uri')"; }
 check() { if "$@"; then t_pass "${label}"; else t_fail "${label}"; fi; }
-review_body_rule() { # review_body_rule <id> <body>
-  stub_gh_json "api repos/o/r/issues/comments/$1 *" "$(jq -cn --arg b "$2" '{body: $b}')"
+review_body_rule() { # review_body_rule <id> <body>: as the post-review job leaves it, with the head its
+  # job checked out (REVIEW_SHA, default HEAD1; "none" for no line) under the marker
+  local b="$2" h="${REVIEW_SHA:-${HEAD1}}"
+  [[ "${h}" == none ]] || b="$(printf '%s\n<!-- verify-pr-head sha=%s -->\n%s' "${b%%$'\n'*}" "${h}" "${b#*$'\n'}")"
+  stub_gh_json "api repos/o/r/issues/comments/$1 *" "$(jq -cn --arg b "${b}" '{body: $b}')"
 }
 
 # --- 0. which PRs the fixer may touch (pr_refusal, pure) ------------------------------------------
@@ -187,6 +195,24 @@ review_body_rule 1 "${REVIEW_OK}"
 review_body_rule 2 "${REVIEW_RC}"
 EVENT=workflow_run WR_PATH=.github/workflows/claude-code-review.yml cmd_route >/dev/null 2>&1
 expect_no_call "a review marker posted by a read-only account steers nothing" "workflow run"
+# The review bot's review counts only for the head its job checked out (the line under the marker),
+# and the head is dated by #44's own suites, never another branch's earlier one on the same commit.
+base_rules "$(prjson)" "$(comments "claude[bot]|2026-11-05T11:00:00Z|${REVIEW_RC}")"
+REVIEW_SHA="${HEAD2}" review_body_rule 1 "${REVIEW_RC}"
+EVENT=workflow_run WR_PATH=.github/workflows/claude-code-review.yml cmd_route >/dev/null 2>&1
+expect_no_call "a Request changes of another head: nothing (the head moved under it)" "workflow run"
+base_rules "$(prjson)" "$(comments "claude[bot]|2026-11-05T11:00:00Z|${REVIEW_RC}")"
+REVIEW_SHA=none review_body_rule 1 "${REVIEW_RC}"
+EVENT=workflow_run WR_PATH=.github/workflows/claude-code-review.yml cmd_route >/dev/null 2>&1
+expect_no_call "a review-bot review that names no head: nothing" "workflow run"
+PUSHED=2026-11-05T11:10:00Z SUITE2_AT=2026-11-05T11:15:00Z base_rules "$(prjson)" "$(comments "claude[bot]|2026-11-05T11:00:00Z|${REVIEW_RC}")"
+review_body_rule 1 "${REVIEW_RC}"
+EVENT=workflow_run WR_PATH=.github/workflows/claude-code-review.yml cmd_route >/dev/null 2>&1
+expect_no_call "the head reached #44 after the review, though another branch had it earlier: nothing" "workflow run"
+SUITE_BRANCH=fix/agent-other base_rules "$(prjson)" "$(comments "claude[bot]|2026-11-05T11:00:00Z|${REVIEW_RC}")"
+review_body_rule 1 "${REVIEW_RC}"
+EVENT=workflow_run WR_PATH=.github/workflows/claude-code-review.yml cmd_route >/dev/null 2>&1
+expect_no_call "no suite of #44 on the head yet: nothing" "workflow run"
 
 base_rules "$(prjson)" '[]'
 EVENT=pull_request_review REVIEW_PR=44 REVIEW_STATE=changes_requested REVIEW_USER=owner-login REVIEW_ID=77 REVIEW_COMMIT="${HEAD1}" \
@@ -658,6 +684,12 @@ expect "preflight: a review that approves is no reason" "$(outv reason)" "stale:
 pre_extra() { review_body_rule 1 "${REVIEW_RC}"; }
 pre_case "$(prjson)" "$(comments "claude[bot]|2026-11-05T09:00:00Z|${REVIEW_RC}")" review comment-1
 expect "preflight: a review older than the head is stale" "$(outv reason)" "stale: the review predates the head"
+pre_extra() { REVIEW_SHA="${HEAD2}" review_body_rule 1 "${REVIEW_RC}"; }
+pre_case "$(prjson)" "$(comments "claude[bot]|2026-11-05T11:00:00Z|${REVIEW_RC}")" review comment-1
+expect "preflight: a review of another head is stale" "$(outv reason)" "stale: the review is of ${HEAD2}, not the head"
+pre_extra() { review_body_rule 1 "${REVIEW_RC}"; }
+SUITE_BRANCH=fix/agent-other pre_case "$(prjson)" "$(comments "claude[bot]|2026-11-05T11:00:00Z|${REVIEW_RC}")" review comment-1
+expect "preflight: no suite of #44 on the head yet is stale" "$(outv reason)" "stale: no check suite of this PR is on the head yet"
 pre_extra() { stub_gh_json 'api repos/o/r/pulls/44/reviews/77 *' "{\"state\":\"CHANGES_REQUESTED\",\"commit_id\":\"${PR_REVIEW_COMMIT:-${HEAD1}}\",\"user\":{\"login\":\"${PR_REVIEWER:-owner-login}\"}}"; }
 pre_case "$(prjson)" '[]' review review-77
 expect "preflight: a writer's changes_requested on the head is a go" "$(outv go)" true

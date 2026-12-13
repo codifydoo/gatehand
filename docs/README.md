@@ -236,8 +236,12 @@ git fetch origin main && git push origin origin/main:agent-runner
   when, on its current head: the agents are on and no breaker is tripped; it is the bot's, open, not
   a draft, mergeable, and carries none of `agent:hold`, `agent:blocked`, `agent:needs-human`,
   `agent:fixing`, `agent:allow-protected`; the latest removal of `agent:hold`, reopen and addition of
-  `agent:pr` were each by the bot or a writer; every `requiredChecks` entry and `agent pr guard` passed;
-  the newest review verdict (by `claude[bot]` or a writer) is Approve and newer than the head; no
+  `agent:pr` were each by the bot or a writer; every `requiredChecks` entry and `agent pr guard` passed
+  in this PR's own check suites on the head (a commit that is also another PR's head carries that
+  PR's runs, which do not count); the newest review verdict (by `claude[bot]` or a writer) is
+  Approve and newer than the head reached this PR, dated by those same suites, and `claude[bot]`'s
+  names the head SHA itself (the review workflow writes the commit it checked out on the line under
+  the review marker; a review of an earlier head, or one naming none, is stale); no
   changed file is protected or in `humanPaths`; and the head contains the default branch's tip. A
   branch that is only behind is updated by the gate, at most once per head and never on top of its
   own update: the head that update made (or one a person merged the base into when the gate asked)

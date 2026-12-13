@@ -6,7 +6,10 @@
 #     review-gh (a wrapper this file writes), and its final message is saved as an artifact;
 #   - post-review: no model, no checkout; mints a Claude App token (OIDC, then Anthropic's token
 #     exchange), posts the review to the run's PR, revokes the token and asserts the comment landed,
-#     or posts the "not reviewed" note.
+#     or posts the "not reviewed" note;
+#   - the head under review: read right after the checkout, before the PR's install-gh and the model,
+#     passed as a job output, and written by the post job on the line under the marker (a head line
+#     in the model's text is dropped); without a full SHA nothing is posted.
 # This drives the REAL `run:` blocks of the wrapper step and the post step against stubs, and pins
 # the jobs' shape around them.
 # t_pass always returns 0, so `test && t_pass … || t_fail …` cannot run both branches.
@@ -252,7 +255,8 @@ reset() { for f in argv stdin log exchange; do : >"${TMP}/${f}"; done; echo '[]'
 envs=(CURL_ARGV="${TMP}/argv" CURL_STDIN="${TMP}/stdin" CURL_LOG="${TMP}/log" POSTED="${TMP}/posted"
   EXCHANGE_DATA="${TMP}/exchange" GITHUB_API_URL='https://api.example.test' GH_API_TOKEN='ghs_jobTokenForTheTest'
   ACTIONS_ID_TOKEN_REQUEST_URL='https://token.example.test/oidc?api-version=2.0' ACTIONS_ID_TOKEN_REQUEST_TOKEN='reqTokenForTheTest'
-  REVIEW_MARKER="${MARKER}" REPO='acme/repo' RUN_URL='https://example.test/run/1' BASELINE=10 PATH="${TMP}/bin:${PATH}")
+  REVIEW_MARKER="${MARKER}" REPO='acme/repo' RUN_URL='https://example.test/run/1' BASELINE=10
+  REVIEWED_SHA=cccccccccccccccccccccccccccccccccccccccc PATH="${TMP}/bin:${PATH}")
 run_post() { # <final message> [VAR=value…]
   reset
   printf '%s' "$1" >"${TMP}/final.md"
@@ -266,8 +270,12 @@ APP='ghs_appTokenForTheReviewPostTest01'
 no_secret_in_argv() { ! grep -qE "${APP}|ghs_jobTokenForTheTest|oidc-jwt-for-the-test|reqTokenForTheTest" "${TMP}/argv"; }
 REVIEW=$'<!-- verify-pr-review -->\n\n### Blocking problems\nNone.\n\n### Verdict\nApprove'
 
+# What lands: the review from the marker line on, with the head the review job checked out on the
+# line under the marker (the only place the merge gate and the fixer read it).
+HEAD_LINE='<!-- verify-pr-head sha=cccccccccccccccccccccccccccccccccccccccc -->'
+POSTED_REVIEW="${MARKER}"$'\n'"${HEAD_LINE}"$'\n'"${REVIEW#*$'\n'}"
 run_post $'Here is the review of #9 you asked for.\n'"${REVIEW}"
-[[ "${rc}" -eq 0 && "$(posted_by app)" == "${REVIEW}" ]] && t_pass "post 1: the final message is posted from the marker line on, as the App" \
+[[ "${rc}" -eq 0 && "$(posted_by app)" == "${POSTED_REVIEW}" ]] && t_pass "post 1: the final message is posted from the marker line on, as the App, the reviewed head under the marker" \
   || t_fail "post 1: rc=${rc}, posted '$(posted_by app)': ${out}"
 expected='GET https://token.example.test/oidc?api-version=2.0&audience=claude-code-github-action none|POST https://api.anthropic.com/api/github/github-app-token-exchange none|POST https://api.example.test/repos/acme/repo/issues/7/comments app|DELETE https://api.example.test/installation/token app|GET https://api.example.test/repos/acme/repo/issues/7/comments?per_page=100&page=1 job|'
 [[ "$(calls)" == "${expected}" ]] && t_pass "post 1: OIDC, exchange, one comment on this run's PR, revoke, then the check with the job's token" \
@@ -276,6 +284,23 @@ expected='GET https://token.example.test/oidc?api-version=2.0&audience=claude-co
   || t_fail "post 1: the exchange asked for '$(cat "${TMP}/exchange")'"
 no_secret_in_argv && t_pass "post 1: no token or request value is in curl's argv" || t_fail "post 1: a secret is in argv"
 
+run_post "${MARKER}"$'\n<!-- verify-pr-head sha=dddddddddddddddddddddddddddddddddddddddd -->\n\n### Verdict\nApprove\n<!-- verify-pr-head sha=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee -->'
+[[ "${rc}" -eq 0 && "$(posted_by app)" == "${MARKER}"$'\n'"${HEAD_LINE}"$'\n\n### Verdict\nApprove' ]] \
+  && t_pass "post 1b: a head line in the model's text is dropped; the job's is the one under the marker" \
+  || t_fail "post 1b: rc=${rc}, posted '$(posted_by app)': ${out}"
+run_post "${MARKER} "$'\n\n### Verdict\nApprove'
+[[ "${rc}" -eq 0 && "$(posted_by app)" == "${MARKER}"$'\n'"${HEAD_LINE}"$'\n\n### Verdict\nApprove' ]] \
+  && t_pass "post 1d: a marker line with trailing space posts the marker exactly, the head under it" \
+  || t_fail "post 1d: rc=${rc}, posted '$(posted_by app)': ${out}"
+run_post "${MARKER} ### Summary"$'\n\n### Verdict\nApprove'
+[[ "${rc}" -eq 0 && "$(posted_by app)" == "${MARKER}"$'\n'"${HEAD_LINE}"$'\n ### Summary\n\n### Verdict\nApprove' ]] \
+  && t_pass "post 1d: text after the marker on its line moves under the head line" \
+  || t_fail "post 1d: rc=${rc}, posted '$(posted_by app)': ${out}"
+for bad in '' 'cccccccc' 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' $'cccccccccccccccccccccccccccccccccccccccc\nx'; do
+  run_post "${REVIEW}" REVIEWED_SHA="${bad}"
+  [[ "${rc}" -ne 0 && ! -s "${TMP}/log" && "${out}" == *"recorded no head SHA"* ]] && t_pass "post 1c: no review is posted without the reviewed head ('${bad//$'\n'/\\n}')" \
+    || t_fail "post 1c: REVIEWED_SHA='${bad}' gave rc=${rc}, calls $(calls): ${out}"
+done
 run_post $'### Blocking problems\nNone.\n\n### Verdict\nApprove'
 [[ "${rc}" -ne 0 && ! -s "${TMP}/log" ]] && t_pass "post 2: a final message without the marker posts nothing and mints nothing" \
   || t_fail "post 2: rc=${rc}, calls $(calls)"
@@ -475,6 +500,31 @@ post_shapes="$(sed -n "s/^          if grep -qE '\\(.*\\)' \"\\\${body}\"; then\
 upload_if="$(awk '/^        id: save$/ {on = 1} on && /uses: actions\/upload-artifact/ {up = 1; next} up && /^        if: / {print; exit}' <<<"${review_job}")"
 [[ "${upload_if}" != *always* && "${upload_if}" != *failure* && "${upload_if}" != *'!cancelled'* ]] \
   && t_pass "job: the upload runs only after the save step passed" || t_fail "job: the upload runs after a failed save: ${upload_if}"
+
+# The head under review: read right after the checkout, before the PR's own install-gh action and the
+# model run, a job output the post job takes; never from the review's text.
+lines="$(grep -nE '^        id: reviewed_head$|^      - uses: \./\.github/actions/install-gh$|^        uses: actions/checkout@|^        id: claude-review$' <<<"${review_job}" | cut -d: -f2- | sed 's/^ *//' | tr '\n' '|')"
+[[ "${lines}" == "uses: actions/checkout@v7|id: reviewed_head|- uses: ./.github/actions/install-gh|id: claude-review|" ]] \
+  && t_pass "job: the reviewed head is read after the checkout, before install-gh and the model" || t_fail "job: the steps run as ${lines}"
+grep -qx '      head_sha: ${{ steps.reviewed_head.outputs.sha }}' <<<"${review_job}" \
+  && grep -qx '          REVIEWED_SHA: ${{ needs.claude-review.outputs.head_sha }}' <<<"${post_job}" \
+  && t_pass "job: the post job takes the reviewed head from the review job's output" || t_fail "job: the reviewed head does not travel as the review job's output"
+extract_run_block "${WORKFLOW}" reviewed_head >"${TMP}/reviewed.sh"
+[[ -s "${TMP}/reviewed.sh" ]] || t_fail "could not extract the reviewed head step's run block"
+git init -q "${TMP}/co" && git -C "${TMP}/co" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m x
+co_head="$(git -C "${TMP}/co" rev-parse HEAD)"
+reviewed_with() { # <event> <event head>; sets sha, out, rc
+  : >"${TMP}/reviewed-out"
+  out="$(cd "${TMP}/co" && env GITHUB_EVENT_NAME="$1" EVENT_HEAD="$2" GITHUB_OUTPUT="${TMP}/reviewed-out" bash "${TMP}/reviewed.sh" 2>&1)"
+  rc=$?
+  sha="$(sed -n 's/^sha=//p' "${TMP}/reviewed-out")"
+}
+reviewed_with workflow_dispatch ''
+[[ "${rc}" -eq 0 && "${sha}" == "${co_head}" ]] && t_pass "reviewed head: a dispatch reviews the checked-out head" || t_fail "reviewed head: dispatch gave rc=${rc} sha='${sha}': ${out}"
+reviewed_with pull_request dddddddddddddddddddddddddddddddddddddddd
+[[ "${rc}" -eq 0 && "${sha}" == dddddddddddddddddddddddddddddddddddddddd ]] && t_pass "reviewed head: the automatic run reviews the head its merge ref was made from" || t_fail "reviewed head: pull_request gave rc=${rc} sha='${sha}': ${out}"
+reviewed_with pull_request 'dddd; echo x'
+[[ "${rc}" -ne 0 && -z "${sha}" ]] && t_pass "reviewed head: anything but a full SHA fails the job" || t_fail "reviewed head: a bad head gave rc=${rc} sha='${sha}'"
 
 printf '\n[review-post] %d passed, %d failed\n' "${pass}" "${fail}"
 [[ "${fail}" -eq 0 ]]

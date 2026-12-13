@@ -13,6 +13,10 @@
 #      be read): a writer's hold or close stands until a writer lifts it; agent:pr on an issue is no
 #      stop; stop_blockers refuses a kind it does not know. A named dispatch skips the rest.
 #   (1b) The gate refuses a run on the default branch, and one whose runner-ref workflow is stale.
+#   (1c) head_pushed_at with a PR reads only that PR's check suites (head_branch its head ref or
+#      refs/pull/N/head) and is undated (3) before one exists; review_head reads the reviewed SHA
+#      only from the line under the marker; request_review takes no review of another head, or of
+#      none named, as the answer to a request.
 #   (2d) Only `<slug>[bot]` and `app/<slug>` are the bot. gh spells a Bot's comment author as the bare
 #      slug, a login a user can register, so comment reads go through gh_issue_marked, which spells
 #      the App's own comments `<slug>[bot]` from REST (user.type Bot, the same node id) and fails
@@ -836,21 +840,62 @@ else
 fi
 if ROLE=fixer request_body breaker 0 "x" /dev/null | grep -q 'coder'; then t_fail "breaker request: the fixer's mentions the coder"; else t_pass "breaker request: and never the coder"; fi
 
-# head_pushed_at: the head's first check suite, unless the PR was force-pushed back to it later.
+# head_pushed_at: the head's first check suite, unless the PR was force-pushed back to it later. With
+# a PR, only that PR's suites (head_branch its head ref or refs/pull/N/head): a commit another branch
+# pushed earlier reached this PR only when this PR's own suites say, and before any exists the head
+# is undated (exit 3), never dated by the other branch or the committer date.
 SHA=cccccccccccccccccccccccccccccccccccccccc
-pushed_case() { # pushed_case <graphql-json|FAIL>
+pushed_case() { # pushed_case <graphql-json|FAIL> [own-suites-json]
+  local own=',{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z"},{"id":2,"head_branch":"refs/pull/44/head","created_at":"2026-11-05T10:00:00Z"}'
+  [[ $# -lt 2 ]] || own="$2"
   stub_gh_reset_rules
   stub_gh_json 'api repos/o/r/commits/*/check-suites*' '{"check_suites":[{"created_at":"2026-11-05T10:05:00Z"},{"created_at":"2026-11-05T10:00:00Z"}]}'
+  stub_gh_json 'api --paginate repos/o/r/commits/*/check-suites*' "{\"check_suites\":[{\"id\":3,\"head_branch\":\"fix/agent-other\",\"created_at\":\"2026-11-05T09:00:00Z\"}${own}]}"
   if [[ "$1" == FAIL ]]; then stub_gh_on 'api graphql *' '' 1 'gh: HTTP 502'; else stub_gh_json 'api graphql *' "$1"; fi
 }
 fp() { jq -cn --arg t "$1" --arg o "$2" '{data: {repository: {pullRequest: {timelineItems: {nodes: [{createdAt: $t, afterCommit: {oid: $o}}]}}}}}'; }
 pushed_case "$(fp 2026-11-05T11:10:00Z "${SHA}")"
 expect "head_pushed_at: without a PR, the first check suite" "$(head_pushed_at "${SHA}")" 2026-11-05T10:00:00Z
-expect "head_pushed_at: a later force-push back to this SHA is when it came back" "$(head_pushed_at "${SHA}" 44)" 2026-11-05T11:10:00Z
+expect "head_pushed_at: a later force-push back to this SHA is when it came back" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T11:10:00Z
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)"
+expect "head_pushed_at: a force-push to another SHA before the first suite does not count" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:00:00Z
+expect "head_pushed_at: another branch's earlier suite on the same commit is not this PR's push" "$(head_pushed_at "${SHA}" 45 fix/agent-other)" 2026-11-05T09:00:00Z
+# Left by a force-push to another SHA after its first suite, then back by a fast-forward: the head
+# came back after that force-push, dated by the PR's first suite since, undated until there is one.
+pushed_case "$(fp 2026-11-05T10:02:00Z dddddddddddddddddddddddddddddddddddddddd)"
+expect "head_pushed_at: back by a push after a force-push away: the PR's first suite since" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:05:00Z
 pushed_case "$(fp 2026-11-05T11:10:00Z dddddddddddddddddddddddddddddddddddddddd)"
-expect "head_pushed_at: a force-push to another SHA does not count" "$(head_pushed_at "${SHA}" 44)" 2026-11-05T10:00:00Z
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: back after a force-push away, no suite since: undated (3), not its first suite" "$?" 3
+pushed_case "$(jq -cn --arg s "${SHA}" '{data: {repository: {pullRequest: {timelineItems: {nodes: [
+  {createdAt: "2026-11-05T11:10:00Z", afterCommit: {oid: $s}}, {createdAt: "2026-11-05T11:20:00Z", afterCommit: {oid: "dddddddddddddddddddddddddddddddddddddddd"}}]}}}}}')"
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: an earlier force-push back to it does not hide a later one away" "$?" 3
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" ',{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z"}'
+expect "head_pushed_at: the PR's branch suite dates it, not the earlier one of another branch" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:05:00Z
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" ',{"id":2,"head_branch":"refs/pull/44/head","created_at":"2026-11-05T10:00:00Z"}'
+expect "head_pushed_at: a suite tagged refs/pull/44/head is the PR's" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:00:00Z
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" ''
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: no suite of the PR on the head yet: undated (3), not the other branch's time" "$?" 3
 pushed_case FAIL
-if head_pushed_at "${SHA}" 44 >/dev/null 2>&1; then t_fail "head_pushed_at: an unreadable timeline reads as fine"; else t_pass "head_pushed_at: an unreadable timeline fails"; fi
+if head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1; then t_fail "head_pushed_at: an unreadable timeline reads as fine"; else t_pass "head_pushed_at: an unreadable timeline fails"; fi
+pushed_case "$(fp 2026-11-05T08:00:00Z "${SHA}")"
+stub_gh_on 'api --paginate repos/o/r/commits/*/check-suites*' '' 1 'gh: HTTP 502'
+stub_gh_reset_rules
+stub_gh_on 'api --paginate repos/o/r/commits/*/check-suites*' '' 1 'gh: HTTP 502'
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: unreadable suites fail (1)" "$?" 1
+if head_pushed_at "${SHA}" 44 >/dev/null 2>&1; then t_fail "head_pushed_at: a PR without its head ref was dated"; else t_pass "head_pushed_at: a PR without its head ref is not dated"; fi
+# review_head: the line the post-review job writes under the marker, and only there.
+rh() { printf '%s' "$1" >"${TMP}/rh.md"; review_head "${TMP}/rh.md"; }
+expect "review_head: the SHA under the marker" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha='"${SHA}"$' -->\n\n### Verdict\nApprove')" "${SHA}"
+expect "review_head: CRLF line ends too" "$(rh $'<!-- verify-pr-review -->\r\n<!-- verify-pr-head sha='"${SHA}"$' -->\r\n')" "${SHA}"
+expect "review_head: the line anywhere else is not it" "$(rh $'<!-- verify-pr-review -->\n\n<!-- verify-pr-head sha='"${SHA}"' -->')" ""
+expect "review_head: not under the marker" "$(rh $'x\n<!-- verify-pr-head sha='"${SHA}"' -->')" ""
+expect "review_head: a short SHA is none" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha=ccccccc -->')" ""
+expect "review_head: a long one is none" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha='"${SHA}"'c -->')" ""
+expect "review_head: no line, nothing" "$(rh $'<!-- verify-pr-review -->\n\n### Verdict\nApprove')" ""
 # review_runs reads every page, from the day before the push on.
 stub_gh_reset_calls
 stub_gh_reset_rules
@@ -998,6 +1043,10 @@ rr_case() {
   AGENT_TRUST_CACHE=()
   if [[ -n "${RR_FAIL:-}" ]]; then stub_gh_on "${RR_FAIL}" '' 1 'gh: HTTP 502'; fi
   stub_gh_json 'api --paginate repos/o/r/issues/44/comments*' "$1"
+  local id
+  while IFS= read -r id; do
+    stub_gh_json "api repos/o/r/issues/comments/${id} *" "$(jq -c --argjson i "${id}" '.[] | select(.id == $i) | {body}' <<<"$1")"
+  done < <(jq -r '.[].id' <<<"$1")
   stub_gh_json 'api --paginate repos/o/r/actions/workflows/claude-code-review.yml/runs*' "${RR_RUNS:-${RR_RUNS_NONE}}"
   # RR_POST: "<started> <completed>" of the same attempt's post-review job, which posts the comment.
   # RR_JOBS: the jobs list as it stands, in place of RR_JOB and RR_POST.
@@ -1045,9 +1094,13 @@ expect "request_review: the fixer's call never repeats a request, however old" "
 # Whether a review posted after the request answers it: the review bot's must come from a job that
 # started after the request (review_attribution) and be unedited; a writer's counts as it is.
 RR_RUN70='{"workflow_runs":[{"id":70,"display_title":"Claude review of PR #44","created_at":"2026-11-05T11:00:01Z","status":"completed"}]}'
-RR_ANSWER="$(rr_comments "gatehand[bot]|2026-11-05T11:00:00Z|$(rr_marker)" "claude[bot]|2026-11-05T11:10:00Z|<!-- verify-pr-review -->")"
+RR_ANSWER="$(rr_comments "gatehand[bot]|2026-11-05T11:00:00Z|$(rr_marker)" "claude[bot]|2026-11-05T11:10:00Z|<!-- verify-pr-review -->"$'\n'"<!-- verify-pr-head sha=${RR_SHA} -->")"
 RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T11:01:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER}"
 expect "request_review: a review its own job posted after the request: answered, not requested again" "$(rr_dispatches)" 0
+RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T11:01:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER//sha=${RR_SHA}/sha=2222222222222222222222222222222222222222}"
+expect "request_review: a review of another head posted after the request: no answer, requested again" "$(rr_dispatches)" 1
+RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T11:01:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER//$'\\n'<!-- verify-pr-head sha=${RR_SHA} -->/}"
+expect "request_review: a review-bot review naming no head: no answer, requested again" "$(rr_dispatches)" 1
 RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T10:50:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER}"
 expect "request_review: a review posted after the request by a job that started before it: no answer, requested again" "$(rr_dispatches)" 1
 RR_RUNS="${RR_RUN70}" rr_case "${RR_ANSWER}"

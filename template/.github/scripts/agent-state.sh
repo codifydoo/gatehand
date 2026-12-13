@@ -851,7 +851,7 @@ REVIEW_MAX_RETRIES=2
 # REVIEW_MAX_RETRIES times per head; then the agent inbox gets one `review` request for the head,
 # and the PR waits for a person. Without [again], a head is requested once.
 request_review() {
-  local pr="$1" sha="$2" why="$3" again="${4:-}" marker times n last age review at who upd seen runs body
+  local pr="$1" sha="$2" why="$3" again="${4:-}" marker times n last age review at who upd seen runs body rf reviewed
   marker="<!-- agent-review-dispatched sha=${sha} -->"
   times="$(pr_bot_marker_times "${pr}" "${marker}")" || return 1
   n="$(grep -c . <<<"${times}")"
@@ -862,16 +862,19 @@ request_review() {
       echo "#${pr}: a review of ${sha:0:9} was already requested"
       return 0
     fi
-    # Answered: a trusted review posted after the request and, for the review bot's, never edited
-    # and written by a job that started after the request. A review whose job started earlier (one
-    # queued ahead of it on the review pool, of an older head) is no answer, and the gate reads it
-    # as stale too.
-    review="$(newest_review "${pr}")" || { echo "#${pr}: a review of ${sha:0:9} was requested at ${last}, and the reviews are unreadable"; return 1; }
+    # Answered: a trusted review posted after the request and, for the review bot's, never edited,
+    # of this head (review_head), and written by a job that started after the request. A review
+    # whose job started earlier (one queued ahead of it on the review pool, of an older head) is no
+    # answer, and the gate reads it as stale too.
+    rf="$(mktemp)"
+    review="$(REVIEW_BODY_FILE="${rf}" newest_review "${pr}")" || { rm -f "${rf}"; echo "#${pr}: a review of ${sha:0:9} was requested at ${last}, and the reviews are unreadable"; return 1; }
+    reviewed="$(review_head "${rf}")"
+    rm -f "${rf}"
     read -r _ at who upd <<<"${review}"
     if [[ -n "${review}" && "${at}" > "${last}" ]]; then
       if [[ "${who}" == "$(policy '.reviewBotLogin')" ]]; then
         seen=none
-        if [[ "${upd:-${at}}" == "${at}" ]]; then
+        if [[ "${upd:-${at}}" == "${at}" && "${reviewed}" == "${sha}" ]]; then
           seen="$(review_attribution "${pr}" "${at}" "${last}")" || { echo "#${pr}: a review of ${sha:0:9} was requested at ${last}, and the review runs are unreadable"; return 1; }
         fi
       else
@@ -972,6 +975,16 @@ newest_review() {
     printf '%s %s %s %s\n' "${id}" "${at}" "${who}" "${upd:-${at}}"
     return 0
   done < <(sort -k2,2r -k1,1nr <<<"${rows}")
+}
+
+# review_head <body-file>: the head SHA a review-bot review says it saw, or nothing. The post-review
+# job (claude-code-review.yml) writes it on the line under the marker, from the commit the review
+# job checked out, and drops the same line from the model's text: only that place counts. A
+# writer's review carries none; the head's push time is what dates theirs.
+review_head() {
+  tr -d '\r' <"$1" | awk -v m="$(policy '.reviewMarker')" '
+    NR == 1 && $0 != m { exit }
+    NR == 2 { if ($0 ~ /^<!-- verify-pr-head sha=[0-9a-f]+ -->$/ && length($0) == 68) { sub(/^<!-- verify-pr-head sha=/, ""); sub(/ -->$/, ""); print } exit }'
 }
 
 # review_runs <pr> [since-iso]: the Claude review runs of the PR (claude-code-review.yml's run-name is
@@ -1209,22 +1222,56 @@ markdown_verdict() {
   verdict_word "${line}"
 }
 
-# head_pushed_at <sha>: when the commit reached GitHub: the earliest check suite created for it,
-# which a commit's own dates (set by whoever made it, the agent included) cannot move. The
-# committer date when no suite exists yet.
+# pr_head_suites <sha> <pr> <head-ref>: the commit's check suites created for this PR's head, as
+# "id created_at app" lines: those whose head_branch is the PR's head ref, or refs/pull/<pr>/head
+# (GitHub tags a pull_request run either way). A commit can be the head of other branches too (one
+# agent PR fast-forwarded to a commit another pushed), and their suites, their times and their
+# check runs, say nothing about this PR. Exit 1 when the suites cannot be read.
+pr_head_suites() {
+  local rows
+  # The branch is matched here, not pasted into the jq program: a ref name may hold a quote.
+  rows="$(gh api --paginate "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" \
+    --jq '.check_suites[] | [.id, .created_at, (.app.slug // ""), (.head_branch // "")] | @tsv')" || return 1
+  awk -F '\t' -v a="$3" -v b="refs/pull/$2/head" '$4 != "" && ($4 == a || $4 == b) { print $1 " " $2 " " $3 }' <<<"${rows}"
+}
+
+# head_pushed_at <sha> [<pr> <head-ref>]: when the commit reached GitHub: the earliest check suite
+# created for it, which a commit's own dates (set by whoever made it, the agent included) cannot
+# move. With a PR, only the suites of that PR's head (pr_head_suites), and exit 3 when it has none
+# yet: the seconds after a push, before any workflow of it has started, are exactly when a time
+# borrowed from another branch, or the committer date, would date an older review as newer. Without
+# a PR, the committer date when no suite exists yet.
 head_pushed_at() {
-  local at forced owner="${GH_REPO%%/*}" repo="${GH_REPO#*/}"
-  at="$(gh api "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" --jq '[.check_suites[].created_at] | min // empty')" || return 1
-  # A force-push back to an older SHA makes it the head again without a new check suite, so its
-  # first suite's time is long before it came back: the PR's latest force-push TO this SHA counts.
-  if [[ -n "${2:-}" ]]; then
-    forced="$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:100){nodes{... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}}}}' \
-      -f o="${owner}" -f r="${repo}" -F n="$2" \
-      --jq "[.data.repository.pullRequest.timelineItems.nodes[]? | select(.afterCommit.oid == \"$1\") | .createdAt] | max // empty")" || return 1
-    if [[ -n "${forced}" && ( -z "${at}" || "${forced}" > "${at}" ) ]]; then at="${forced}"; fi
+  local at forced suites last to owner="${GH_REPO%%/*}" repo="${GH_REPO#*/}"
+  if [[ -z "${2:-}" ]]; then
+    at="$(gh api "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" --jq '[.check_suites[].created_at] | min // empty')" || return 1
+    [[ -n "${at}" ]] || at="$(gh api "repos/${GH_REPO}/commits/$1" --jq '.commit.committer.date')" || return 1
+    [[ -n "${at}" ]] || return 1
+    printf '%s\n' "${at}"
+    return 0
   fi
-  [[ -n "${at}" ]] || at="$(gh api "repos/${GH_REPO}/commits/$1" --jq '.commit.committer.date')" || return 1
-  [[ -n "${at}" ]] || return 1
+  [[ -n "${3:-}" ]] || return 1
+  suites="$(pr_head_suites "$1" "$2" "$3")" || return 1
+  at="$(awk 'NF { print $2 }' <<<"${suites}" | sort | head -1)"
+  [[ -n "${at}" ]] || return 3
+  # The head may have left this SHA and come back since its first suite: only a force-push moves a
+  # branch off a commit and back, so with none after that suite it holds. If the latest force-push
+  # (to any SHA) came later: when it went TO this SHA, it is when the head came back (a force-push
+  # back to an older SHA starts no new suite); when it went elsewhere, the head came back by a
+  # later push, which the first of this PR's suites created after that force-push dates, and none
+  # yet is undated.
+  forced="$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:100){nodes{... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}}}}' \
+    -f o="${owner}" -f r="${repo}" -F n="$2" \
+    --jq '[.data.repository.pullRequest.timelineItems.nodes[]? | select(.createdAt != null)] | sort_by(.createdAt) | last // empty | "\(.createdAt) \(.afterCommit.oid // "")"')" || return 1
+  read -r last to <<<"${forced}"
+  if [[ -n "${last:-}" && "${last}" > "${at}" ]]; then
+    if [[ "${to}" == "$1" ]]; then
+      at="${last}"
+    else
+      at="$(awk -v f="${last}" 'NF && $2 > f { print $2 }' <<<"${suites}" | sort | head -1)"
+      [[ -n "${at}" ]] || return 3
+    fi
+  fi
   printf '%s\n' "${at}"
 }
 

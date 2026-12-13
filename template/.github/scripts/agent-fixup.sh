@@ -136,17 +136,25 @@ route_ci() {
   esac
 }
 
-# review_is_current <pr> <comment-id> <at> <who> <head> <updated>: exit 0 when the review comment is
-# about the PR's current head: newer than the head's push and, for the review bot's, never edited
-# and written by a review job that started after the push (a review that began on the old head and
-# posted later saw the old diff). The review bot never edits its review, so an edited one is not its
-# verdict: someone else wrote over it.
+# review_is_current <pr> <comment-id> <at> <who> <head> <updated> <head-ref> <body-file>: exit 0
+# when the review comment is about the PR's current head: newer than the head reached this PR and,
+# for the review bot's, of that exact SHA (review_head), never edited and written by a review job
+# that started after the push (a review that began on the old head and posted later saw the old
+# diff). The review bot never edits its review, so an edited one is not its verdict: someone else
+# wrote over it.
 # Prints why not otherwise; exit 2 when that cannot be read.
 review_is_current() {
-  local pr="$1" at="$3" who="$4" head="$5" upd="${6:-$3}" pushed seen
-  pushed="$(head_pushed_at "${head}" "${pr}")" || { echo "head unreadable"; return 2; }
+  local pr="$1" at="$3" who="$4" head="$5" upd="${6:-$3}" ref="$7" body="$8" pushed seen reviewed
+  pushed="$(head_pushed_at "${head}" "${pr}" "${ref}")"
+  case $? in
+    0) ;;
+    3) echo "no check suite of this PR is on the head yet"; return 1 ;;
+    *) echo "head unreadable"; return 2 ;;
+  esac
   [[ "${at}" > "${pushed}" ]] || { echo "the review predates the head"; return 1; }
   [[ "${who}" == "$(policy '.reviewBotLogin')" ]] || return 0
+  reviewed="$(review_head "${body}")"
+  [[ "${reviewed}" == "${head}" ]] || { echo "the review is of ${reviewed:-an unnamed head}, not the head"; return 1; }
   [[ "${upd}" == "${at}" ]] || { echo "the review was edited after it was posted"; return 1; }
   seen="$(review_attribution "${pr}" "${at}" "${pushed}")" || { echo "review runs unreadable"; return 2; }
   case "${seen}" in
@@ -173,7 +181,7 @@ route_reviews() {
     verdict="$(review_verdict <"${f}")"
     if [[ "${verdict}" != request-changes ]]; then echo "#${pr}: newest review says ${verdict}"; continue; fi
     sha="$(jq -r .headRefOid <<<"${json}")"
-    cur="$(review_is_current "${pr}" "${id}" "${at}" "${who}" "${sha}" "${upd}")"
+    cur="$(review_is_current "${pr}" "${id}" "${at}" "${who}" "${sha}" "${upd}" "$(jq -r .headRefName <<<"${json}")" "${f}")"
     case $? in
       0) ;;
       1) echo "#${pr}: ${cur} (${sha:0:9})"; continue ;;
@@ -344,8 +352,8 @@ source_current() {
       read -r rid at who upd <<<"${review}"
       [[ "${rid:-}" == "${id}" ]] || { rm -f "${f}"; echo "comment ${id} is no longer the newest review"; return 1; }
       [[ "$(review_verdict <"${f}")" == request-changes ]] || { rm -f "${f}"; echo "the review does not ask for changes"; return 1; }
+      review_is_current "$(jq -r .number <<<"${json}")" "${id}" "${at}" "${who}" "${head}" "${upd}" "$(jq -r .headRefName <<<"${json}")" "${f}" || { rm -f "${f}"; return 1; }
       rm -f "${f}"
-      review_is_current "$(jq -r .number <<<"${json}")" "${id}" "${at}" "${who}" "${head}" "${upd}" || return 1
       ;;
     review:review-[0-9]*)
       review="$(gh api "repos/${GH_REPO}/pulls/$(jq -r .number <<<"${json}")/reviews/${src#review-}" \

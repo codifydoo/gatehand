@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.12.9 (2026-12-13)
+
+- Security: the merge gate could take one PR's Approve, CI and PR guard for another PR's head. It
+  dated the head by the commit's earliest check suite on any branch and read the check runs of the
+  commit, whichever PR made them, so an agent PR fast-forwarded to a commit another agent PR had
+  pushed earlier read its Approve of the old head as a review of the new one, and the other PR's
+  green CI and `agent pr guard` as its own (needs `AGENT_AUTO_MERGE=true`). Now:
+  - the Claude review workflow records the commit it checked out (a step before the PR's own
+    actions and the model run) and the post-review job writes it under the review marker as
+    `<!-- verify-pr-head sha=<sha> -->`, dropping that line from the model's text; the gate, the
+    fixer and the review-retry check count a `claude[bot]` review only for that exact SHA;
+  - the head is dated, and the required checks are read, only from the PR's own check suites on it
+    (`head_branch` its head ref or `refs/pull/N/head`, check runs with `filter=all`); before any
+    exists the head is undated and the gate waits, never falling back to the committer date. A head
+    that a force-push moved off a SHA and a later push brought back is dated by this PR's first
+    suite since that force-push. A writer's review carries no SHA and is still dated against the
+    push, now this PR's own;
+  - a review whose marker line carries more text posts with the marker alone on line 1 and the
+    rest under the head line, so its head can be read.
+  Reviews posted before this version name no head, so they no longer count: once updated, open agent
+  PRs wait until a fresh review is posted. The gate asks for one on heads its own update made or the agents
+  already asked a review of; for the rest, dispatch one (`gh workflow run "Claude Code Review" -f
+  pr=<n>`). The outboxes still push a commit that another branch already holds; with the above that
+  no longer lends it the other PR's results. sproobo-v6 can drop `head_shared_fails` from
+  `hooks/lib.sh`.
+  Installed repositories need an update to get it.
+
 ## 0.12.8 (2026-12-12)
 
 - Security: a triage account (which can remove labels without write access) could steer the fixer.
