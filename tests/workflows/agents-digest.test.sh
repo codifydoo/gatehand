@@ -86,8 +86,10 @@ ISSUES_JSON="$(
 )"
 
 # The note as the merge gate (agent-state.sh mark_merged) writes it.
-note() { jq -cn --arg a "$1" --arg b "$2" '{author: {login: $a}, body: $b}'; }
-merged() { note gatehand "<!-- agent-merged pr=$1 -->"$'\n'"#$1 is merged. It is not deployed yet: close this issue once the fix is live."; }
+note() { jq -cn --arg a "$1" --arg b "$2" --arg i "${3:-IC_x}" '{id: $i, author: {login: $a}, body: $b}'; }
+# gh spells the App's comment author as the bare slug; REST (DPD_REST) says the IC_m* comments are its.
+merged() { note gatehand "<!-- agent-merged pr=$1 -->"$'\n'"#$1 is merged. It is not deployed yet: close this issue once the fix is live." "IC_m$1"; }
+DPD_REST='[{"node_id":"IC_m103","user":{"login":"gatehand[bot]","type":"Bot"}},{"node_id":"IC_m100","user":{"login":"gatehand[bot]","type":"Bot"}},{"node_id":"IC_m106","user":{"login":"gatehand[bot]","type":"Bot"}},{"node_id":"IC_imp","user":{"login":"gatehand","type":"User"}}]'
 dpd() { jq -cn --argjson n "$1" --arg t "$2" '{number: $n, title: $t, comments: [inputs]}' < <(shift 2; for c in "$@"; do printf '%s\n' "${c}"; done); }
 DPD_JSON="$(
   {
@@ -96,6 +98,7 @@ DPD_JSON="$(
     dpd 25 'Second PR' "$(merged 100)" "$(merged 106)"
     dpd 26 'Forged merge note' "$(note mallory '<!-- agent-merged pr=101 -->')"
     dpd 27 'App-form login' "$(note app/gatehand '<!-- agent-merged pr=107 -->')"
+    dpd 28 'Impostor merge note' "$(note gatehand '<!-- agent-merged pr=108 -->' IC_imp)"
   } | jq -s .
 )"
 
@@ -149,6 +152,7 @@ setup() {
   stub_gh_json 'issue list --state open --limit 500 --json number,title,labels *' "${ISSUES_JSON}"
   stub_gh_json 'issue view 45 --json body *' "$(jq -cn --arg b "${INBOX_BODY}" '{body: $b}')"
   stub_gh_json 'issue list --state open --label agent:done-pending-deploy *' "${DPD_JSON}"
+  for n in 22 25 28; do stub_gh_json "api --paginate repos/o/r/issues/${n}/comments*" "${DPD_REST}"; done
   stub_gh_json 'pr list --state all --author app/gatehand *' "${PRS_JSON}"
   stub_gh_json 'api repos/o/r/actions/workflows/ci.yml/runs?event=pull_request&branch=fix%2Fagent-x101&per_page=100 *' \
     "$(ci_runs '2026-11-03T10:00:00Z|failure' '2026-11-03T09:00:05Z|success' '2026-11-03T08:59:00Z|failure')"
@@ -184,6 +188,7 @@ has "waiting: the bot's merge note in gh's app/ form counts too" '- #27 App-form
 has "waiting: no merge note from the bot" '- #24 No merge note: merged, but with no merge note. Check it is live, then close it.' "${out}"
 has "waiting: the last merged PR is the one named" '- #25 Second PR: #106 is merged.' "${out}"
 has "waiting: a person's merge note is not the bot's" '- #26 Forged merge note: merged, but with no merge note' "${out}"
+has "waiting: a merge note by a user holding the bare slug is not the bot's" '- #28 Impostor merge note: merged, but with no merge note' "${out}"
 
 has "PRs: the summary" 'Opened 3, merged 1, closed unmerged 1; 2 open now. Of the 3 opened, CI passed on the first push for 1 and the first Claude review approved 0.' "${out}"
 has "PRs: merged, first CI run after opening, FIRST review by the bot, one fix" '| #101 fix(cp): a \| piped title | merged after 3 h 16 min | passed | request-changes | 1 |' "${out}"

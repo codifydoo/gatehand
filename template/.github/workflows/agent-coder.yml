@@ -161,7 +161,8 @@ jobs:
       # it installs toolchains never reaches the model. A named dispatch is checked from the latest
       # label applied by someone with write access (else the oldest label any person applied, else
       # the issue's creation) or the run's start, whichever is earlier; an auto-pick from the
-      # trusted label.
+      # trusted label. The task is then posted on the issue, fenced (agent-state.sh show-task), so
+      # the person who vouched for it sees exactly what the model reads.
       - name: snapshot the task
         id: snapshot
         if: steps.gate.outputs.go == 'true' && steps.pick.outputs.issue != ''
@@ -170,9 +171,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ISSUE: ${{ steps.pick.outputs.issue }}
           SINCE: ${{ inputs.issue != '' && steps.clock.outputs.now || 'label' }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/task"
           bash .github/scripts/agent-state.sh snapshot "$ISSUE" "$RUNNER_TEMP/task/task.md" "$SINCE"
+          bash .github/scripts/agent-state.sh show-task "$ISSUE" "$RUNNER_TEMP/task/task.md"
       - uses: actions/upload-artifact@v7
         if: steps.gate.outputs.go == 'true' && steps.pick.outputs.issue != ''
         with:

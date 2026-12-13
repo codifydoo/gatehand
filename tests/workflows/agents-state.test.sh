@@ -13,6 +13,20 @@
 #      be read): a writer's hold or close stands until a writer lifts it; agent:pr on an issue is no
 #      stop; stop_blockers refuses a kind it does not know. A named dispatch skips the rest.
 #   (1b) The gate refuses a run on the default branch, and one whose runner-ref workflow is stale.
+#   (1c) head_pushed_at with a PR reads only that PR's check suites (head_branch its head ref or
+#      refs/pull/N/head; an Actions suite only when a workflow run of this repository made it, never
+#      a fork's PR's from a branch of the same name) and is undated (3) before one exists; review_head reads the reviewed SHA
+#      only from the line under the marker; request_review takes no review of another head, or of
+#      none named, as the answer to a request.
+#   (2d) Only `<slug>[bot]` and `app/<slug>` are the bot. gh spells a Bot's comment author as the bare
+#      slug, a login a user can register, so comment reads go through gh_issue_marked, which spells
+#      the App's own comments `<slug>[bot]` from REST (user.type Bot, the same node id) and fails
+#      when REST cannot be read. A user holding the slug is looked up like anyone: its comments stay
+#      out of the task, its locks and fast-track marker count for nothing, its labels are a person's,
+#      and its hold lift or agent:allow-protected does not count.
+#   (2e) show-task posts the task file on the issue, fenced longer than any backtick run in it, with
+#      the `agent-task` marker the sanitiser skips, capped under maxCommentBytes; a failed post or an
+#      empty task never stops the run.
 #   (2c) An import whose every location is in a path the coder may not touch (a never glob, or a
 #      protected one without agent:allow-protected) is skipped by the pick; a location it cannot
 #      read, or none, counts as open, and so does any line of the list that is not one readable bullet;
@@ -136,7 +150,7 @@ issue() { # issue <n> <created> <labels-csv> <body> [locks]
   labels="$(jq -cn --arg l "$3" '$l | split(",") | map(select(. != "") | {name: .})')"
   jq -cn --argjson n "$1" --arg c "$2" --argjson labels "${labels}" --arg b "$4" --argjson k "${5:-0}" \
     '{number: $n, state: "OPEN", createdAt: $c, labels: $labels, body: $b,
-      comments: ([range(0; $k) | {author: {login: "gatehand"}, body: "<!-- agent:lock role=coder run=1 attempt=1 expires=x -->"}]
+      comments: ([range(0; $k) | {author: {login: "gatehand[bot]"}, body: "<!-- agent:lock role=coder run=1 attempt=1 expires=x -->"}]
         + [{author: {login: "outsider"}, body: "<!-- agent:lock role=coder run=9 attempt=9 expires=x -->"},
            {author: {login: "outsider"}, body: "<!-- agent:lock role=coder run=9 attempt=9 expires=x -->"}])}'
 }
@@ -175,15 +189,19 @@ labeler_case() { # labeler_case <timeline-json> <perm-of-everyone-else> [edit…
   stub_gh_json 'api repos/o/r/collaborators/owner-login/permission*' '{"permission":"admin"}'
   stub_gh_json 'api repos/o/r/collaborators/*/permission*' "{\"permission\":\"${perm}\"}"
   if [[ $# -gt 0 ]]; then stub_gh_json 'api graphql *' "$(edits "$@")"; else stub_gh_json 'api graphql *' "$(edits)"; fi
-  if [[ -n "${FT_VIEW:-}" ]]; then stub_gh_on 'issue view 8 --json author,createdAt,comments' "${FT_VIEW}"; fi
+  if [[ -n "${FT_VIEW:-}" ]]; then stub_gh_on 'issue view 8 --json number,author,createdAt,comments' "${FT_VIEW}"; fi
+  # REST says who wrote each comment: IC_1 is the App's unless FT_REST says otherwise.
+  local app_rest='[{"node_id":"IC_1","user":{"login":"gatehand[bot]","type":"Bot"}}]'
+  stub_gh_json 'api --paginate repos/o/r/issues/8/comments*' "${FT_REST:-${app_rest}}"
   if labeler_trusted 8 2>/dev/null; then echo yes; else echo no; fi
 }
-# ft_view <author> [comment-author] [comment-body]: the issue view triage_fast_tracked reads.
+# ft_view <author> [comment-author] [comment-body]: the issue view triage_fast_tracked reads. gh spells
+# a Bot's comment author as the bare slug; REST (FT_REST) says whose it is.
 FT_MARK='<!-- agent-triage:fast-track -->
 A low-severity Claude Security finding by a writer: queued for the coder agent.'
 ft_view() {
-  jq -cn --arg a "$1" --arg ca "${2:-app/gatehand}" --arg cb "${3-${FT_MARK}}" \
-    '{author: {login: $a}, createdAt: "2026-11-05T08:00:00Z", comments: [{author: {login: $ca}, body: $cb}]}'
+  jq -cn --arg a "$1" --arg ca "${2:-gatehand}" --arg cb "${3-${FT_MARK}}" \
+    '{number: 8, author: {login: $a}, createdAt: "2026-11-05T08:00:00Z", comments: [{id: "IC_1", author: {login: $ca}, body: $cb}]}'
 }
 T0=2026-11-05T10:00:00Z
 T1=2026-11-05T11:00:00Z
@@ -223,9 +241,9 @@ expect "fast track: the bot's label + its triage comment + a writer's own issue 
 expect "fast track: the triage comment written by anyone but the bot is not" \
   "$(FT_VIEW="$(ft_view owner-login outsider)" labeler_case "${BOTLABEL}" read)" no
 expect "fast track: a bot comment without the fast-track marker is not" \
-  "$(FT_VIEW="$(ft_view owner-login app/gatehand 'The coder agent picked this up.')" labeler_case "${BOTLABEL}" read)" no
+  "$(FT_VIEW="$(ft_view owner-login gatehand 'The coder agent picked this up.')" labeler_case "${BOTLABEL}" read)" no
 expect "fast track: the bot's candidate marker is not a fast track" \
-  "$(FT_VIEW="$(ft_view owner-login app/gatehand '<!-- agent-triage:candidate -->
+  "$(FT_VIEW="$(ft_view owner-login gatehand '<!-- agent-triage:candidate -->
 A high-severity Claude Security finding: marked agent:candidate.')" labeler_case "${BOTLABEL}" read)" no
 expect "fast track: an issue a read-only collaborator opened is not" \
   "$(FT_VIEW="$(ft_view outsider)" labeler_case "${BOTLABEL}" read)" no
@@ -539,6 +557,103 @@ expect "snapshot (named): the owner re-applying the label after an edit vouches 
 expect "snapshot (named): a later label by a writer does move it" \
   "$(snap_case "${T3}" "$(jq -s . <(ev labeled agent:ready outsider "${T0}") <(ev labeled agent:ready owner-login "${T2}"))" "${T1}|outsider")" yes
 
+# --- 2d. who the agent bot is -----------------------------------------------------------------------
+# gh spells a Bot's COMMENT author as the bare slug, which is a login any user account can register.
+# Only `<slug>[bot]` and `app/<slug>` are the bot; gh_issue_marked spells the App's own comments
+# `<slug>[bot]` from REST (user.type Bot, the same node id) and leaves a user's bare slug alone.
+for l in 'gatehand[bot]' 'app/gatehand'; do
+  if is_agent_bot "${l}"; then t_pass "is_agent_bot: ${l} is the bot"; else t_fail "is_agent_bot: ${l} is not the bot"; fi
+done
+if is_agent_bot gatehand; then t_fail "is_agent_bot: the bare slug passed as the bot"; else t_pass "is_agent_bot: the bare slug is not the bot"; fi
+stub_gh_reset_rules
+stub_gh_reset_calls
+AGENT_TRUST_CACHE=()
+stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"read"}'
+if actor_trusted gatehand; then t_fail "actor_trusted: a read-only user holding the bare slug was trusted"; else t_pass "actor_trusted: a user holding the bare slug is not trusted without write access"; fi
+expect_call "actor_trusted: ...its access is looked up like anyone's" "collaborators/gatehand/permission"
+IMPOSTOR='{"number":9,"comments":[
+  {"id":"IC_a","author":{"login":"gatehand"},"body":"<!-- agent:lock role=coder run=1 attempt=1 expires=x -->","createdAt":"2026-11-05T09:00:00Z"},
+  {"id":"IC_b","author":{"login":"gatehand"},"body":"<!-- agent:lock role=coder run=2 attempt=1 expires=x -->","createdAt":"2026-11-05T09:30:00Z"},
+  {"id":"IC_c","author":{"login":"owner-login"},"body":"a writer","createdAt":"2026-11-05T10:00:00Z"}]}'
+IMPOSTOR_REST='[{"node_id":"IC_a","user":{"login":"gatehand[bot]","type":"Bot"}},{"node_id":"IC_b","user":{"login":"gatehand","type":"User"}},{"node_id":"IC_c","user":{"login":"owner-login","type":"User"}}]'
+stub_gh_reset_rules
+stub_gh_json 'api --paginate repos/o/r/issues/9/comments*' "${IMPOSTOR_REST}"
+marked="$(mark_bot_comments "${IMPOSTOR}")"
+expect "marked: the App's comment is spelled <slug>[bot]" "$(jq -r '.comments[0].author.login' <<<"${marked}")" 'gatehand[bot]'
+expect "marked: a user's bare slug stays a person's" "$(jq -r '.comments[1].author.login' <<<"${marked}")" gatehand
+expect "marked: so only the App's lock counts as an attempt" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${marked}")" 1
+expect "unmarked: a bare-slug lock counts for nothing" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${IMPOSTOR}")" 0
+stub_gh_reset_calls
+marked="$(mark_bot_comments "[${IMPOSTOR}, {\"number\":10,\"comments\":[{\"id\":\"IC_d\",\"author\":{\"login\":\"owner-login\"},\"body\":\"b\"}]}]")"
+expect "marked (a list): the App's comment of #9" "$(jq -r '.[0].comments[0].author.login' <<<"${marked}")" 'gatehand[bot]'
+expect_no_call "marked (a list): an issue with no bare-slug comment is not read again" "issues/10/comments"
+stub_gh_reset_rules
+stub_gh_on 'api --paginate repos/o/r/issues/9/comments*' '' 1 'gh: HTTP 502'
+if mark_bot_comments "${IMPOSTOR}" >/dev/null 2>&1; then t_fail "marked: an unreadable REST read passed"; else t_pass "marked: an unreadable REST read fails, never counts as no lock"; fi
+stub_gh_reset_rules
+stub_gh_on 'issue view 9 --json number,state,title,body,labels,createdAt,comments' "${IMPOSTOR}"
+stub_gh_json 'api --paginate repos/o/r/issues/9/comments*' "${IMPOSTOR_REST}"
+expect "gh_issue_marked: a view comes back marked" \
+  "$(gh_issue_marked view 9 --json number,state,title,body,labels,createdAt,comments | jq -r '[.comments[].author.login] | join(",")')" 'gatehand[bot],gatehand,owner-login'
+# The task: the impostor's comments are a person's (no write access), so they stay out.
+stub_gh_reset_rules
+AGENT_TRUST_CACHE=()
+stub_gh_on 'issue view 9 --json number,title,body,labels,author,comments,createdAt' \
+  "$(jq -c '.title = "t" | .body = "b" | .labels = [] | .createdAt = "2026-11-01T00:00:00Z"
+    | .comments[0].body = "said by the App" | .comments[1].body = "said by the impostor"' <<<"${IMPOSTOR}")"
+stub_gh_json 'api --paginate repos/o/r/issues/9/comments*' "${IMPOSTOR_REST}"
+stub_gh_json 'api --paginate repos/o/r/issues/9/timeline*' "$(by owner-login)"
+stub_gh_json 'api repos/o/r/collaborators/owner-login/permission*' '{"permission":"admin"}'
+stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"read"}'
+stub_gh_json 'api graphql *' "$(edits)"
+if cmd_snapshot 9 "${TMP}/imp.md" label 2>/dev/null && grep -q 'said by the App' "${TMP}/imp.md" && ! grep -q 'said by the impostor' "${TMP}/imp.md"; then
+  t_pass "snapshot: the App's comment is in the task, the bare-slug user's is not"
+else
+  t_fail "snapshot: $(cat "${TMP}/imp.md" 2>/dev/null | tail -5)"
+fi
+expect "fast track: the marker from a user holding the bare slug is not the bot's" \
+  "$(FT_REST='[{"node_id":"IC_1","user":{"login":"gatehand","type":"User"}}]' FT_VIEW="$(ft_view owner-login)" labeler_case "${BOTLABEL}" read)" no
+expect "fast track: nor when REST cannot say whose it is" \
+  "$(FT_REST='[]' FT_VIEW="$(ft_view owner-login)" labeler_case "${BOTLABEL}" read)" no
+stub_gh_reset_rules
+stub_gh_json 'api --paginate repos/o/r/issues/8/timeline*' "$(jq -s . <(ev labeled agent:ready gatehand "${T0}") <(ev labeled agent:ready 'gatehand[bot]' "${T1}"))"
+expect "person_labels: a label by a user holding the bare slug is a person's; the App's is not" "$(person_labels 8)" "gatehand|${T0}"
+stub_gh_reset_rules
+AGENT_TRUST_CACHE=()
+stub_gh_json 'api --paginate repos/o/r/issues/8/timeline*' "$(jq -s . <(ev unlabeled agent:hold gatehand "${T0}"))"
+stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"triage"}'
+expect "stop_blockers: a hold lifted by a user holding the bare slug still stands" \
+  "$(stop_blockers 8 unlabeled)" "agent:hold was removed by gatehand, who has no write access: a writer re-adds and removes it to lift the stop"
+stub_gh_reset_rules
+stub_gh_json 'api repos/o/r/issues/8/labels*' '[{"name":"agent:allow-protected"}]'
+stub_gh_json 'api --paginate repos/o/r/issues/8/timeline*' "$(jq -s . <(ev labeled agent:allow-protected gatehand "${T0}"))"
+pr_allow_protected 8
+expect "pr_allow_protected: agent:allow-protected added by a user holding the bare slug opens nothing" "$?" 1
+
+# --- 2e. the task, shown to the person who vouched for it ---------------------------------------------
+# show-task posts task.md on the issue, fenced, with a marker the sanitiser skips. The fence is
+# longer than any backtick run in the task, the text is capped, and a failed post is not fatal.
+stub_gh_reset_rules
+stub_gh_reset_calls
+printf 'line one\n```\nfenced ```` four\n```\n' >"${TMP}/task-show.md"
+RUN_ID=4242 cmd_show_task 9 "${TMP}/task-show.md"
+body="$(stub_gh_last_body 'issue comment 9 *')"
+expect "show-task: one comment, with the agent-task marker first" "$(head -1 <<<"${body}")" "<!-- agent-task run=4242 -->"
+expect "show-task: fenced longer than the task's longest backtick run" "$(grep -c '^````` text$' <<<"${body}")" 1
+expect "show-task: the task inside, as written" "$(grep -c '^fenced ```` four$' <<<"${body}")" 1
+stub_gh_reset_calls
+: >"${TMP}/task-empty.md"
+cmd_show_task 9 "${TMP}/task-empty.md"
+expect_no_call "show-task: an empty task posts nothing" "issue comment 9"
+python3 -c 'print("x" * 70000)' >"${TMP}/task-big.md"
+stub_gh_reset_calls
+cmd_show_task 9 "${TMP}/task-big.md"
+expect "show-task: a long task is capped under maxCommentBytes" \
+  "$(( $(stub_gh_last_body 'issue comment 9 *' | wc -c) <= $(policy '.maxCommentBytes') ))" 1
+stub_gh_on 'issue comment 9 *' '' 1 'gh: HTTP 502'
+cmd_show_task 9 "${TMP}/task-show.md" 2>/dev/null
+expect "show-task: a failed post is logged, not fatal" "$?" 0
+
 # --- 3. finalize -----------------------------------------------------------------------------------
 expect "plan: pr-opened (allow-protected is one-shot)" "$(finalize_plan pr-opened '' 1 2)" "agent:pr-open|agent:in-progress,agent:allow-protected|"
 expect "plan: blocked" "$(finalize_plan blocked '' 1 2)" "agent:blocked,agent:needs-human|agent:in-progress,agent:allow-protected|blocked"
@@ -567,7 +682,7 @@ finalize_with() { # finalize_with <outcome> <attempt> [reason]
   # One second per finalize: two finalizes at the same instant would write the same row, which the
   # ledger then keeps once (agent-ledger.sh _append_row), and ledger_rows reads the newest.
   AGENT_NOW_EPOCH=$((AGENT_NOW_EPOCH + 1))
-  OUTCOME="$1" ATTEMPT="$2" REASON="${3:-}" ISSUE=7 RUN_ID=555 FINAL_DIR="${TMP}/final" \
+  OUTCOME="$1" ATTEMPT="$2" REASON="${3:-}" ISSUE=7 RUN_ID="${FIN_RUN:-555}" FINAL_DIR="${TMP}/final" \
     PR_URL=https://github.com/o/r/pull/42 PR_NUMBER=42 cmd_finalize >/dev/null 2>&1
 }
 mkdir -p "${TMP}/final"
@@ -576,11 +691,12 @@ expect_call "pr-opened: agent:pr-open replaces agent:in-progress" "issue edit 7 
 expect_no_call "pr-opened: no inbox request" "issue comment 99"
 expect "pr-opened: a ledger row was written" \
   "$(git --git-dir="${TMP}/ledger.git" show agent-ledger:runs/2026-11.jsonl | jq -r 'select(.run_id=="555") | "\(.outcome) \(.issue) \(.pr)"')" "pr-opened 7 42"
-finalize_with failed 1 "the code job ended as failure"
+# Three runs (556-558) in a row without a PR: the breaker counts each run's failure once.
+FIN_RUN=556 finalize_with failed 1 "the code job ended as failure"
 expect_call "failed with attempts left: back to agent:ready" "issue edit 7 --add-label agent:ready --remove-label agent:in-progress"
 expect_no_call "failed with attempts left: no inbox request" "issue comment 99"
 printf 'Fixing this needs scripts/runner-bootstrap.sh.\n' >"${TMP}/final/blocked.md"
-finalize_with blocked 1
+FIN_RUN=557 finalize_with blocked 1
 expect_call "blocked: agent:blocked + agent:needs-human" "issue edit 7 --add-label agent:blocked --add-label agent:needs-human --remove-label agent:in-progress"
 req="$(stub_gh_last_body 'issue comment 99 *')"
 expect "blocked: the inbox request carries the marker agent-inbox.sh looks up" \
@@ -589,7 +705,7 @@ expect "blocked: the request names its own id in the commands" "$(grep -c '/appr
 expect "blocked: the agent's note is quoted" "$(grep -c '^> Fixing this needs' <<<"${req}")" 1
 expect_call "blocked: the request is listed in the inbox body" "issue edit 99 --body-file"
 rm -f "${TMP}/final/blocked.md"
-finalize_with failed 2 "x"
+FIN_RUN=558 finalize_with failed 2 "x"
 expect_call "last attempt failed: blocked" "issue edit 7 --add-label agent:blocked --add-label agent:needs-human --remove-label agent:in-progress"
 if stub_gh_any_body "<!-- agent-req:REQ-20261105-abcd role=coder issue=7 kind=failed -->"; then
   t_pass "last attempt failed: a 'failed' request"
@@ -656,7 +772,7 @@ fj="$(CODE_STEPS[1]="${forged}"; codesteps "${forged}")"
 if pre_agent_failure "${fj}" 'implement (agent)' implement "${CODER_PRE_AGENT_STEPS[@]}" >/dev/null; then t_fail "pre-agent: a step name carrying markup must count"; else t_pass "pre-agent: a step name carrying markup counts"; fi
 
 # The issue's attempts: a lock is voided only by the BOT's no-attempt marker for the same run.
-attempts_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{comments: [
+attempts_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}[bot]" '{comments: [
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=111 attempt=1 expires=x -->\nThe coder agent picked this up"},
   {author: {login: $bot}, body: "<!-- agent:no-attempt run=111 -->\nThe run failed before the agent started"},
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=222 attempt=1 expires=x -->"},
@@ -664,7 +780,7 @@ attempts_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{comments: [
 expect "attempts: the bot's marker voids its run's lock; anyone else's voids nothing" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${attempts_json}")" 1
 # "Re-run all jobs" on run 333: its first attempt died before the model, so the re-run picked the
 # issue again as attempt 1, reached the model and failed. The first attempt's marker is not its own.
-rerun_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{state: "OPEN", body: "## Done when\nx", labels: [], comments: [
+rerun_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}[bot]" '{state: "OPEN", body: "## Done when\nx", labels: [], comments: [
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=333 attempt=1 expires=x run_attempt=1 -->"},
   {author: {login: $bot}, body: "<!-- agent:no-attempt run=333 run_attempt=1 -->"},
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=333 attempt=1 expires=x run_attempt=2 -->"},
@@ -672,8 +788,8 @@ rerun_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{state: "OPEN", body: "## Do
 expect "attempts: a re-run's lock is not voided by its first attempt's marker" "$(jq -r "${JQ_ISSUE_DEFS} locks" <<<"${rerun_json}")" 1
 expect "attempts: so with one attempt allowed the issue is not picked again" "$(jq -r --argjson res "$(closed_path_res)" "${JQ_ISSUE_DEFS} skip_reason(1; \$res)" <<<"${rerun_json}")" "already attempted 1 times"
 expect "attempts: a marker voids its own run attempt's lock" \
-  "$(jq -c '.comments += [{author: {login: "'"${AGENT_BOT_SLUG}"'"}, body: "<!-- agent:no-attempt run=333 run_attempt=2 -->"}]' <<<"${rerun_json}" | jq -r "${JQ_ISSUE_DEFS} locks")" 0
-old_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}" '{comments: [
+  "$(jq -c '.comments += [{author: {login: "'"${AGENT_BOT_SLUG}"'[bot]"}, body: "<!-- agent:no-attempt run=333 run_attempt=2 -->"}]' <<<"${rerun_json}" | jq -r "${JQ_ISSUE_DEFS} locks")" 0
+old_json="$(jq -cn --arg bot "${AGENT_BOT_SLUG}[bot]" '{comments: [
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=444 attempt=1 expires=x run_attempt=2 -->"},
   {author: {login: $bot}, body: "<!-- agent:no-attempt run=444 -->"},
   {author: {login: $bot}, body: "<!-- agent:lock role=coder run=445 attempt=1 expires=x -->"},
@@ -725,21 +841,81 @@ else
 fi
 if ROLE=fixer request_body breaker 0 "x" /dev/null | grep -q 'coder'; then t_fail "breaker request: the fixer's mentions the coder"; else t_pass "breaker request: and never the coder"; fi
 
-# head_pushed_at: the head's first check suite, unless the PR was force-pushed back to it later.
+# head_pushed_at: the head's first check suite, unless the PR was force-pushed back to it later. With
+# a PR, only that PR's suites (head_branch its head ref or refs/pull/N/head): a commit another branch
+# pushed earlier reached this PR only when this PR's own suites say, and before any exists the head
+# is undated (exit 3), never dated by the other branch or the committer date.
 SHA=cccccccccccccccccccccccccccccccccccccccc
-pushed_case() { # pushed_case <graphql-json|FAIL>
+pushed_case() { # pushed_case <graphql-json|FAIL> [own-suites-json]
+  local own=',{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z"},{"id":2,"head_branch":"refs/pull/44/head","created_at":"2026-11-05T10:00:00Z"}'
+  [[ $# -lt 2 ]] || own="$2"
   stub_gh_reset_rules
   stub_gh_json 'api repos/o/r/commits/*/check-suites*' '{"check_suites":[{"created_at":"2026-11-05T10:05:00Z"},{"created_at":"2026-11-05T10:00:00Z"}]}'
+  stub_gh_json 'api --paginate repos/o/r/commits/*/check-suites*' "{\"check_suites\":[{\"id\":3,\"head_branch\":\"fix/agent-other\",\"created_at\":\"2026-11-05T09:00:00Z\"}${own}]}"
+  local runs='{"workflow_runs":[{"check_suite_id":1,"head_repository":{"full_name":"o/r"}},{"check_suite_id":2,"head_repository":{"full_name":"o/r"}},{"check_suite_id":3,"head_repository":{"full_name":"o/r"}}]}'
+  stub_gh_json 'api --paginate repos/o/r/actions/runs?head_sha=*' "${RUNS:-${runs}}"
   if [[ "$1" == FAIL ]]; then stub_gh_on 'api graphql *' '' 1 'gh: HTTP 502'; else stub_gh_json 'api graphql *' "$1"; fi
 }
 fp() { jq -cn --arg t "$1" --arg o "$2" '{data: {repository: {pullRequest: {timelineItems: {nodes: [{createdAt: $t, afterCommit: {oid: $o}}]}}}}}'; }
 pushed_case "$(fp 2026-11-05T11:10:00Z "${SHA}")"
 expect "head_pushed_at: without a PR, the first check suite" "$(head_pushed_at "${SHA}")" 2026-11-05T10:00:00Z
-expect "head_pushed_at: a later force-push back to this SHA is when it came back" "$(head_pushed_at "${SHA}" 44)" 2026-11-05T11:10:00Z
+expect "head_pushed_at: a later force-push back to this SHA is when it came back" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T11:10:00Z
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)"
+expect "head_pushed_at: a force-push to another SHA before the first suite does not count" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:00:00Z
+expect "head_pushed_at: another branch's earlier suite on the same commit is not this PR's push" "$(head_pushed_at "${SHA}" 45 fix/agent-other)" 2026-11-05T09:00:00Z
+# Left by a force-push to another SHA after its first suite, then back by a fast-forward: the head
+# came back after that force-push, dated by the PR's first suite since, undated until there is one.
+pushed_case "$(fp 2026-11-05T10:02:00Z dddddddddddddddddddddddddddddddddddddddd)"
+expect "head_pushed_at: back by a push after a force-push away: the PR's first suite since" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:05:00Z
 pushed_case "$(fp 2026-11-05T11:10:00Z dddddddddddddddddddddddddddddddddddddddd)"
-expect "head_pushed_at: a force-push to another SHA does not count" "$(head_pushed_at "${SHA}" 44)" 2026-11-05T10:00:00Z
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: back after a force-push away, no suite since: undated (3), not its first suite" "$?" 3
+pushed_case "$(jq -cn --arg s "${SHA}" '{data: {repository: {pullRequest: {timelineItems: {nodes: [
+  {createdAt: "2026-11-05T11:10:00Z", afterCommit: {oid: $s}}, {createdAt: "2026-11-05T11:20:00Z", afterCommit: {oid: "dddddddddddddddddddddddddddddddddddddddd"}}]}}}}}')"
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: an earlier force-push back to it does not hide a later one away" "$?" 3
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" ',{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z"}'
+expect "head_pushed_at: the PR's branch suite dates it, not the earlier one of another branch" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:05:00Z
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" ',{"id":2,"head_branch":"refs/pull/44/head","created_at":"2026-11-05T10:00:00Z"}'
+expect "head_pushed_at: a suite tagged refs/pull/44/head is the PR's" "$(head_pushed_at "${SHA}" 44 fix/agent-x)" 2026-11-05T10:00:00Z
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" ''
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: no suite of the PR on the head yet: undated (3), not the other branch's time" "$?" 3
 pushed_case FAIL
-if head_pushed_at "${SHA}" 44 >/dev/null 2>&1; then t_fail "head_pushed_at: an unreadable timeline reads as fine"; else t_pass "head_pushed_at: an unreadable timeline fails"; fi
+if head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1; then t_fail "head_pushed_at: an unreadable timeline reads as fine"; else t_pass "head_pushed_at: an unreadable timeline fails"; fi
+pushed_case "$(fp 2026-11-05T08:00:00Z "${SHA}")"
+stub_gh_on 'api --paginate repos/o/r/commits/*/check-suites*' '' 1 'gh: HTTP 502'
+stub_gh_reset_rules
+stub_gh_on 'api --paginate repos/o/r/commits/*/check-suites*' '' 1 'gh: HTTP 502'
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: unreadable suites fail (1)" "$?" 1
+if head_pushed_at "${SHA}" 44 >/dev/null 2>&1; then t_fail "head_pushed_at: a PR without its head ref was dated"; else t_pass "head_pushed_at: a PR without its head ref is not dated"; fi
+# pr_head_suites: an Actions suite is the PR's only when a workflow run of this repository made it.
+# A fork's PR from a branch named like #44's, on the same commit, tags its suite with the bare name.
+export RUNS='{"workflow_runs":[{"check_suite_id":1,"head_repository":{"full_name":"o/r"}},{"check_suite_id":4,"head_repository":{"full_name":"fork/r"}}]}'
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" \
+  ',{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z","app":{"slug":"github-actions"}},{"id":4,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:30:00Z","app":{"slug":"github-actions"}},{"id":5,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:40:00Z","app":{"slug":"github-actions"}},{"id":6,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:50:00Z","app":{"slug":"cursor"}}'
+expect "pr_head_suites: a fork's run's suite and a run-less Actions suite are not the PR's; another app's is" \
+  "$(pr_head_suites "${SHA}" 44 fix/agent-x)" $'1 2026-11-05T10:05:00Z github-actions\n6 2026-11-05T09:50:00Z cursor'
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" \
+  ',{"id":4,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:30:00Z","app":{"slug":"github-actions"}}'
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: a fork's suite alone leaves the head undated (3)" "$?" 3
+unset RUNS
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)"
+stub_gh_reset_rules
+stub_gh_json 'api --paginate repos/o/r/commits/*/check-suites*' '{"check_suites":[{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z"}]}'
+stub_gh_on 'api --paginate repos/o/r/actions/runs?head_sha=*' '' 1 'gh: HTTP 502'
+if pr_head_suites "${SHA}" 44 fix/agent-x >/dev/null 2>&1; then t_fail "pr_head_suites: unreadable runs read as fine"; else t_pass "pr_head_suites: unreadable runs fail"; fi
+# review_head: the line the post-review job writes under the marker, and only there.
+rh() { printf '%s' "$1" >"${TMP}/rh.md"; review_head "${TMP}/rh.md"; }
+expect "review_head: the SHA under the marker" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha='"${SHA}"$' -->\n\n### Verdict\nApprove')" "${SHA}"
+expect "review_head: CRLF line ends too" "$(rh $'<!-- verify-pr-review -->\r\n<!-- verify-pr-head sha='"${SHA}"$' -->\r\n')" "${SHA}"
+expect "review_head: the line anywhere else is not it" "$(rh $'<!-- verify-pr-review -->\n\n<!-- verify-pr-head sha='"${SHA}"' -->')" ""
+expect "review_head: not under the marker" "$(rh $'x\n<!-- verify-pr-head sha='"${SHA}"' -->')" ""
+expect "review_head: a short SHA is none" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha=ccccccc -->')" ""
+expect "review_head: a long one is none" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha='"${SHA}"'c -->')" ""
+expect "review_head: no line, nothing" "$(rh $'<!-- verify-pr-review -->\n\n### Verdict\nApprove')" ""
 # review_runs reads every page, from the day before the push on.
 stub_gh_reset_calls
 stub_gh_reset_rules
@@ -887,6 +1063,10 @@ rr_case() {
   AGENT_TRUST_CACHE=()
   if [[ -n "${RR_FAIL:-}" ]]; then stub_gh_on "${RR_FAIL}" '' 1 'gh: HTTP 502'; fi
   stub_gh_json 'api --paginate repos/o/r/issues/44/comments*' "$1"
+  local id
+  while IFS= read -r id; do
+    stub_gh_json "api repos/o/r/issues/comments/${id} *" "$(jq -c --argjson i "${id}" '.[] | select(.id == $i) | {body}' <<<"$1")"
+  done < <(jq -r '.[].id' <<<"$1")
   stub_gh_json 'api --paginate repos/o/r/actions/workflows/claude-code-review.yml/runs*' "${RR_RUNS:-${RR_RUNS_NONE}}"
   # RR_POST: "<started> <completed>" of the same attempt's post-review job, which posts the comment.
   # RR_JOBS: the jobs list as it stands, in place of RR_JOB and RR_POST.
@@ -934,9 +1114,13 @@ expect "request_review: the fixer's call never repeats a request, however old" "
 # Whether a review posted after the request answers it: the review bot's must come from a job that
 # started after the request (review_attribution) and be unedited; a writer's counts as it is.
 RR_RUN70='{"workflow_runs":[{"id":70,"display_title":"Claude review of PR #44","created_at":"2026-11-05T11:00:01Z","status":"completed"}]}'
-RR_ANSWER="$(rr_comments "gatehand[bot]|2026-11-05T11:00:00Z|$(rr_marker)" "claude[bot]|2026-11-05T11:10:00Z|<!-- verify-pr-review -->")"
+RR_ANSWER="$(rr_comments "gatehand[bot]|2026-11-05T11:00:00Z|$(rr_marker)" "claude[bot]|2026-11-05T11:10:00Z|<!-- verify-pr-review -->"$'\n'"<!-- verify-pr-head sha=${RR_SHA} -->")"
 RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T11:01:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER}"
 expect "request_review: a review its own job posted after the request: answered, not requested again" "$(rr_dispatches)" 0
+RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T11:01:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER//sha=${RR_SHA}/sha=2222222222222222222222222222222222222222}"
+expect "request_review: a review of another head posted after the request: no answer, requested again" "$(rr_dispatches)" 1
+RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T11:01:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER//$'\\n'<!-- verify-pr-head sha=${RR_SHA} -->/}"
+expect "request_review: a review-bot review naming no head: no answer, requested again" "$(rr_dispatches)" 1
 RR_RUNS="${RR_RUN70}" RR_JOB="2026-11-05T10:50:00Z 2026-11-05T11:12:00Z" rr_case "${RR_ANSWER}"
 expect "request_review: a review posted after the request by a job that started before it: no answer, requested again" "$(rr_dispatches)" 1
 RR_RUNS="${RR_RUN70}" rr_case "${RR_ANSWER}"

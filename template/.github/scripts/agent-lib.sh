@@ -450,10 +450,44 @@ closed_path_res() {
 
 # --- who is trusted ----------------------------------------------------------------------------------
 
-# The agent bot, as the different APIs spell it.
+# The agent bot, as the APIs spell it: `<slug>[bot]` (REST) and `app/<slug>` (gh's PR and issue
+# authors). No user login can hold `[`, `]` or `/`. gh spells a Bot's COMMENT author as the bare
+# `<slug>` (GraphQL `author { login }`), but that is an ordinary login a user account can register,
+# so it is never the bot here: gh_issue_marked spells the bot's own comments `<slug>[bot]` first.
 AGENT_BOT_SLUG="$(policy '.botLogin')"
 AGENT_BOT_SLUG="${AGENT_BOT_SLUG%\[bot\]}"
-is_agent_bot() { case "$1" in "${AGENT_BOT_SLUG}" | "${AGENT_BOT_SLUG}[bot]" | "app/${AGENT_BOT_SLUG}") return 0 ;; esac; return 1; }
+is_agent_bot() { case "$1" in "${AGENT_BOT_SLUG}[bot]" | "app/${AGENT_BOT_SLUG}") return 0 ;; esac; return 1; }
+
+# mark_bot_comments <issue-json>: the JSON (one issue, or an array of them, as `gh issue view/list
+# --json number,…,comments` prints it) with each comment the agent bot wrote spelled `<slug>[bot]`.
+# Only an issue with a bare `<slug>` comment is read again, from REST `issues/N/comments`, whose
+# `user.login` is `<slug>[bot]` and `user.type` `Bot` for the App, and whose `node_id` is gh's
+# comment `id`. A bare `<slug>` comment REST does not confirm stays as it is: a person's. Exit 1
+# when a read fails, so a caller never counts the bot's markers as missing because of an outage.
+mark_bot_comments() {
+  local out="$1" n ids
+  while IFS= read -r n; do
+    [[ -n "${n}" ]] || continue
+    ids="$(gh api --paginate "repos/${GH_REPO}/issues/${n}/comments?per_page=100" \
+      --jq ".[] | select(.user.login == \"${AGENT_BOT_SLUG}[bot]\" and .user.type == \"Bot\") | .node_id")" || return 1
+    out="$(jq --argjson n "${n}" --arg s "${AGENT_BOT_SLUG}" --arg ids "${ids}" '
+      ($ids | split("\n") | map(select(. != ""))) as $bot
+      | def mark: if .number == $n then .comments |= map(if (.author.login // "") == $s and ((.id // "") | IN($bot[]))
+          then .author.login = $s + "[bot]" else . end) else . end;
+      if type == "array" then map(mark) else mark end' <<<"${out}")" || return 1
+  done < <(jq -r --arg s "${AGENT_BOT_SLUG}" '(if type == "array" then .[] else . end)
+    | select([.comments[]? | .author.login // ""] | index($s)) | .number' <<<"${out}")
+  printf '%s\n' "${out}"
+}
+
+# gh_issue_marked view|list <gh args…>: `gh issue view|list` with mark_bot_comments applied. Every
+# read whose comments decide anything (the bot's markers, who may be quoted to the model) goes
+# through here; `--json` must include `number`.
+gh_issue_marked() {
+  local json
+  json="$(gh issue "$@")" || return 1
+  mark_bot_comments "${json}"
+}
 
 # actor_trusted <login>: exit 0 for the agent bot or anyone with write access or more, 1 for anyone
 # else, 2 when the lookup failed (not cached, so a later call asks again). Every caller that only
@@ -491,16 +525,21 @@ pr_allow_protected() {
 }
 
 # stop_lifts <issue-or-pr>: from ONE read of its timeline, who last removed agent:hold, last
-# reopened it and last added agent:pr, as `unlabeled|<login>`, `reopened|<login>` and
-# `labeled|<login>` lines, only for what happened (an empty login: an event with no actor). The
-# latest is taken here, not in jq: gh runs --jq once per page. Exit 1 when the timeline cannot be
-# read. A label renamed or deleted repo-wide leaves no `unlabeled` event, so that is not seen.
+# reopened it, last added agent:pr, last removed agent:blocked and last removed agent:needs-human, as
+# `unlabeled|<login>`, `reopened|<login>`, `labeled|<login>`, `cleared-blocked|<login>` and
+# `cleared-needs-human|<login>` lines, only for what happened (an empty login: an event with no
+# actor). Each label's removal is kept apart, so a writer's later removal of one cannot hide a triage
+# account's removal of the other. The latest is taken here, not in jq: gh
+# runs --jq once per page. Exit 1 when the timeline cannot be read. A label renamed or deleted
+# repo-wide leaves no `unlabeled` event, so that is not seen.
 stop_lifts() {
   local events kind
   events="$(gh api --paginate "repos/${GH_REPO}/issues/$1/timeline?per_page=100" \
-    --jq '.[] | select((.event == "unlabeled" and .label.name == "agent:hold") or .event == "reopened"
-      or (.event == "labeled" and .label.name == "agent:pr")) | "\(.event)|\(.actor.login // "")"')" || return 1
-  for kind in unlabeled reopened labeled; do
+    --jq '.[] | select(.event == "reopened" or (.event == "labeled" and .label.name == "agent:pr")
+        or (.event == "unlabeled" and (.label.name | IN("agent:hold", "agent:blocked", "agent:needs-human"))))
+      | "\(if .event == "unlabeled" and .label.name != "agent:hold" then "cleared-" + (.label.name | ltrimstr("agent:")) else .event end)|\(.actor.login // "")"')" \
+    || return 1
+  for kind in unlabeled reopened labeled cleared-blocked cleared-needs-human; do
     grep "^${kind}|" <<<"${events}" | tail -1
   done
   return 0
@@ -508,26 +547,33 @@ stop_lifts() {
 
 # stop_blockers <issue-or-pr> [kind...]: a writer's stop stands until a writer or the agent bot lifts
 # it (the triage role can remove labels and reopen, but sits below the write-access line). Of
-# stop_lifts' events (the kinds named: unlabeled, reopened, labeled; all three by default), the
+# stop_lifts' events (the kinds named: unlabeled, reopened, labeled, cleared; the first three by
+# default, so the merge gate's call is unchanged), the
 # latest of each must be by someone actor_trusted says yes to; one line per one that is not, and
 # `timeline unreadable` when it cannot be read. No such event is no blocker, so the bot's own agent:pr
 # at a PR's creation passes. An event with no actor is untrusted; GitHub's `ghost` (a deleted
 # account) has no write access, so actor_trusted says no to it. The merge gate asks for all three
 # on a PR; the coder's pick asks for `unlabeled` and `reopened` on an issue, or a triage account
 # could lift a writer's hold, or reopen an issue a writer closed, and the PR that follows would carry
-# no lift of its own. A kind it does not know is a blocker, so a typo never reads as "no stop".
+# no lift of its own. The fixer asks for `unlabeled` and `cleared` on a PR: a triage account could
+# otherwise lift a writer's hold, or the block the fixer set when it asked a person, and the next
+# red CI or review would dispatch a fix. A kind it does not know is a blocker, so a typo never reads
+# as "no stop".
 stop_blockers() {
   local n="$1" lifts kind who t what fix
   shift
+  [[ $# -gt 0 ]] || set -- unlabeled reopened labeled
   for kind in "$@"; do
-    case "${kind}" in unlabeled | reopened | labeled) ;; *) echo "stop_blockers: unknown kind '${kind}'"; return 0 ;; esac
+    case "${kind}" in unlabeled | reopened | labeled | cleared) ;; *) echo "stop_blockers: unknown kind '${kind}'"; return 0 ;; esac
   done
   lifts="$(stop_lifts "${n}")" || { echo "timeline unreadable"; return 0; }
   while IFS='|' read -r kind who; do
     [[ -n "${kind}" ]] || continue
-    [[ $# -eq 0 ]] || [[ " $* " == *" ${kind} "* ]] || continue
+    [[ " $* " == *" ${kind} "* || ( "${kind}" == cleared-* && " $* " == *" cleared "* ) ]] || continue
     case "${kind}" in
       unlabeled) what="agent:hold was removed by" fix="a writer re-adds and removes it to lift the stop" ;;
+      cleared-blocked) what="agent:blocked was removed by" fix="a writer re-adds and removes it to lift the stop" ;;
+      cleared-needs-human) what="agent:needs-human was removed by" fix="a writer re-adds and removes it to lift the stop" ;;
       reopened) what="it was reopened by" fix="a writer closes and reopens it to lift the stop" ;;
       labeled) what="agent:pr was added by" fix="a writer removes and re-adds it to lift the stop" ;;
     esac

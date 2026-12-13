@@ -19,6 +19,9 @@
 #   5. The review's bypasses stay closed: a non-ASCII protected path (which plain `--name-only`
 #      would quote), a `!` path even WITH permission, a commit authored as someone else, a closing
 #      keyword hidden after 300 KB of message, and an over-long body are all refused.
+#   6. publish-fix re-reads the PR before the push and stops, pushing nothing, when it was closed,
+#      drafted, lost agent:pr or carries a stop label, or when agent:hold, agent:blocked or
+#      agent:needs-human was last removed by someone without write access (a triage account).
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -404,7 +407,9 @@ publish_fix() {
   if [[ -n "${LABELS_FAIL:-}" ]]; then stub_gh_on 'api repos/o/r/issues/44/labels*' '' 1 'gh: HTTP 502'; fi
   stub_gh_json 'api repos/o/r/issues/44/labels*' "${PR_LABELS:-[{\"name\":\"agent:pr\"}]}"
   stub_gh_json 'api --paginate repos/o/r/issues/44/timeline*' \
-    "[{\"event\":\"labeled\",\"label\":{\"name\":\"agent:allow-protected\"},\"actor\":{\"login\":\"${APPLIER:-gatehand[bot]}\"}}]"
+    "[{\"event\":\"labeled\",\"label\":{\"name\":\"agent:allow-protected\"},\"actor\":{\"login\":\"${APPLIER:-gatehand[bot]}\"}}${LIFTS:+,${LIFTS}}]"
+  stub_gh_json 'api repos/o/r/collaborators/owner-login/permission*' '{"permission":"admin"}'
+  stub_gh_json 'api repos/o/r/collaborators/*/permission*' '{"permission":"triage"}'
   stub_gh_on 'api -X POST markdown --input -' ''
   local pr_view='{"state":"OPEN","isDraft":false,"labels":[{"name":"agent:pr"},{"name":"agent:fixing"}]}'
   stub_gh_json 'pr view 44 --json state,isDraft,labels *' "${PR_VIEW:-${pr_view}}"
@@ -645,6 +650,23 @@ for v in '{"state":"CLOSED","isDraft":false,"labels":[{"name":"agent:pr"}]}|is C
   PR_VIEW="${v%%|*}" publish_fix
   expect "fix: a PR that ${v#*|} meanwhile: stopped" "$(outv reason)" "stopped: #44 ${v#*|}; nothing was pushed"
   expect "fix: nothing pushed (${v#*|})" "$(remote_head)" "${PRHEAD}"
+done
+# A label that is gone counts only when a writer or the bot took it off: a triage account can remove
+# labels, and a fix that was pending when it lifted a writer's hold must not be pushed.
+for v in 'agent:hold|triager|stopped' 'agent:blocked|triager|stopped' 'agent:needs-human|triager|stopped' \
+  'agent:hold|owner-login|pushed' 'agent:blocked|gatehand[bot]|pushed'; do
+  IFS='|' read -r lab who want <<<"${v}"
+  fix_case "fixlift$RANDOM"
+  agent_commit cli/table.go $'fix(cli): make the nil-table test deterministic\n\nRefs #7'
+  fix_bundle
+  LIFTS="{\"event\":\"unlabeled\",\"label\":{\"name\":\"${lab}\"},\"actor\":{\"login\":\"${who}\"}}" publish_fix
+  if [[ "${want}" == stopped ]]; then
+    expect "fix: ${lab} removed by a triage account meanwhile: refused" "$(outv outcome)" refused
+    expect "fix: ...saying who" "$(outv reason | grep -c "removed by ${who}, who has no write access")" 1
+    expect "fix: nothing pushed (${lab} lifted by ${who})" "$(remote_head)" "${PRHEAD}"
+  else
+    expect "fix: ${lab} removed by ${who}: pushed" "$(outv outcome)" fix-pushed
+  fi
 done
 fix_case fixdraft
 agent_commit cli/table.go $'fix(cli): make the nil-table test deterministic\n\nRefs #7'

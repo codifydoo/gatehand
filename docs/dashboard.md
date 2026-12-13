@@ -417,7 +417,8 @@ Approve | Request changes
 Approve takes no note. A Request changes note is plain text, at most 2,000 characters, with no `<`
 and no code fence, so nothing in it can hide or swallow the verdict line under it; a note may write
 its own "Verdict" heading, and the last one, the page's, still wins. The merge gate counts the
-verdict only while it is the newest review and newer than the head: a push after it makes it stale.
+verdict only while it is the newest review and newer than the head reached the PR (by the PR's own
+check suites on it): a push after it makes it stale.
 The verdict is for the head the preview names (the confirm refuses if it moved); read that head on
 GitHub first. Approve is refused while the fixer works on the PR, since its push would come after.
 A person's comment starts the fixer only when the fixer routes reviews, after the next Claude review

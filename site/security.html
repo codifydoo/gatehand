@@ -81,15 +81,18 @@
       </div>
       <div class="card">
         <h3>Untrusted text</h3>
-        <p>Issue text is framed as data and stripped of invisible format characters; only writers'
-          comments reach the model. Text the bot posts has <code>@mentions</code> and
-          <code>&lt;!--</code> neutralised.</p>
+        <p>Issue text is framed as data and stripped of invisible format characters, and the model
+          reads only what GitHub shows of it: GitHub renders it and the visible text is kept, so
+          nothing GitHub hid from the person who queued it (comments, attribute values, link titles)
+          reaches the model. Only writers' comments reach the model. Text the bot posts has <code>@mentions</code>
+          and <code>&lt;!--</code> neutralised.</p>
       </div>
       <div class="card">
         <h3>Trust anchored on a person</h3>
         <p>The coder takes an issue only if the latest <code>agent:ready</code> came from someone with
-          write access and nobody without it edited the issue since. Inbox commands count only from
-          the owner you name.</p>
+          write access and nobody without it edited the issue since. A writer's stop stands until a
+          writer lifts it, whatever a triage account removes. Inbox commands count only from the
+          owner you name.</p>
       </div>
     </div>
     <h3>The review runs the PR's code</h3>

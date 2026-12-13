@@ -116,7 +116,10 @@ _breaker_save() { mkdir -p state && jq -S . >state/breaker.json.new && mv state/
 # of its write), a step whose key is among the role's recent_keys (its last 20) is not counted again:
 # the push of an earlier attempt landed though it reported an error, and other runs' steps may have
 # landed since. If that step tripped the breaker (tripped_key), it says "tripped" again, so the
-# caller still files the inbox request.
+# caller still files the inbox request. A failure of a <run> already among the role's recent_runs
+# (its last 50 failures) is not counted again, whatever its key: a run fails once, though its finalize
+# and the sweep may both record it. <run> is `<run-id>.<run-attempt>` where the caller knows the
+# attempt, so a re-run (which keeps the run id) still counts; `local…` (no run id) is never deduped.
 _breaker_record() {
   local role="$1" outcome="$2" run="$3" key="${4:-}" threshold now state
   threshold="$(policy ".roles[\"${role}\"].breakerThreshold // 3")"
@@ -127,6 +130,10 @@ _breaker_record() {
       return 0
     fi
     _breaker_load | jq -e --arg r "${role}" --arg k "${key}" '(.[$r].recent_keys // []) | index($k) != null' >/dev/null && return 0
+  fi
+  if ! breaker_is_success "${outcome}" && [[ "${run}" != local* ]] \
+    && _breaker_load | jq -e --arg r "${role}" --arg run "${run}" '(.[$r].recent_runs // []) | index($run) != null' >/dev/null; then
+    return 0
   fi
   if breaker_is_success "${outcome}"; then
     state="$(_breaker_load | jq --arg r "${role}" --arg o "${outcome}" --arg run "${run}" --arg now "${now}" \
@@ -141,6 +148,7 @@ _breaker_record() {
       | ($b.consecutive + 1) as $n
       | .[$r] = ($b + {consecutive: $n, last_run: $run, last_outcome: $o, updated_at: $now})
       | if $k == "" then . else .[$r].recent_keys = (((.[$r].recent_keys // []) + [$k]) | .[-20:]) end
+      | if ($run | startswith("local")) then . else .[$r].recent_runs = (((.[$r].recent_runs // []) + [$run]) | .[-50:]) end
       | if $n >= $t and ($b.tripped_at // null) == null
         then .[$r].tripped_at = $now
              | (if $k == "" then . else .[$r].tripped_key = $k end)

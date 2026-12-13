@@ -13,10 +13,16 @@
 #     JOINER, the Hangul fillers, the unassigned rest of U+E0000-E0FFF), and every control character
 #     (category Cc) except tab, newline and carriage return. Any of them inside a tag name would
 #     also hide that tag from the escape below;
-#   - `<!--` becomes `&lt;!--`, so an HTML comment (invisible on GitHub) is visible to the model as
+#   - the body and each comment are what GitHub SHOWS of them: GitHub renders them and only the
+#     visible text is kept (agent-visible-text.py), so nothing GitHub hides from the person who applied
+#     agent:ready (HTML comments, reference definitions, attribute values, link titles, alt text, …)
+#     reaches the model. A failed render fails the task, never falls back to the raw text. The title
+#     is plain text on GitHub and is kept as written;
+#   - `<!--` becomes `&lt;!--`, so the visible text of a code span or block that shows one reads as
 #     the literal text it is, and cannot forge the agents' own markers;
 #   - comments are kept only from TRUSTED_COMMENTERS, the accounts preflight found to have write
-#     access, which includes the agent bot's own earlier comments (agent-state.sh snapshot). Not
+#     access, which includes the agent bot's own earlier comments (agent-state.sh snapshot), but
+#     never its lock, run or task comments (the last quotes an earlier task back). Not
 #     author_association: COLLABORATOR and MEMBER include read-only accounts. Unset means no
 #     comments at all, so it fails closed;
 #   - the frame's tags are escaped inside the content, so the text cannot end the frame. Every `<`
@@ -39,11 +45,27 @@ if [[ "${1:-}" == "--from-json" ]]; then
   json="$(cat "$2")"
 else
   [[ "${1:-}" =~ ^[0-9]+$ ]] || { echo "usage: agent-sanitize-input.sh <issue-number>" >&2; exit 2; }
-  json="$(gh issue view "$1" --json number,title,body,labels,author,comments)"
+  # shellcheck source=/dev/null
+  source "$(dirname "${BASH_SOURCE[0]}")/agent-lib.sh"
+  json="$(gh_issue_marked view "$1" --json number,title,body,labels,author,comments)"
 fi
+VISIBLE_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/agent-visible-text.py"
+export VISIBLE_PY
 
 python3 -I -c '
-import json, os, re, sys, unicodedata
+import importlib.util, json, os, re, sys, unicodedata
+
+spec = importlib.util.spec_from_file_location("agent_visible_text", os.environ["VISIBLE_PY"])
+vis = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vis)
+
+
+def shown(markdown):
+    try:
+        return vis.visible(markdown)
+    except vis.RenderError as e:
+        sys.stderr.write("agent-sanitize-input: %s\n" % e)
+        sys.exit(1)
 
 issue = json.loads(sys.stdin.read())
 TRUSTED = {u for u in os.environ.get("TRUSTED_COMMENTERS", "").split(",") if u}
@@ -55,7 +77,9 @@ IGNORABLE = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x18
 
 def hidden(ch):
     cat = unicodedata.category(ch)
-    if cat == "Cf" or (cat == "Cc" and ch not in "\t\n\r"):
+    # U+FFFD: the GitHub render shows a control character as one, which would hide a tag from the
+    # escape below.
+    if cat == "Cf" or (cat == "Cc" and ch not in "\t\n\r") or ch == "\ufffd":
         return True
     cp = ord(ch)
     return any(lo <= cp <= hi for lo, hi in IGNORABLE)
@@ -79,19 +103,19 @@ out.append("<untrusted-issue>")
 out.append("Title: " + clean(issue.get("title")))
 out.append("Labels: " + clean(labels))
 out.append("")
-out.append(clean(issue.get("body")))
+out.append(clean(shown(issue.get("body"))).rstrip("\n"))
 kept = 0
 for c in issue.get("comments") or []:
     author = (c.get("author") or {}).get("login", "")
     if author not in TRUSTED:
         continue
     body = c.get("body") or ""
-    if "<!-- agent:lock " in body or "<!-- agent-run:" in body:
+    if "<!-- agent:lock " in body or "<!-- agent-run:" in body or "<!-- agent-task " in body:
         continue
     kept += 1
     out.append("")
     out.append("--- comment by %s (%s) ---" % (clean(author), c.get("createdAt", "")))
-    out.append(clean(body))
+    out.append(clean(shown(body)).rstrip("\n"))
 out.append("</untrusted-issue>")
 out.append("")
 out.append("(%d comment(s) from people with write access included; all other comments left out.)" % kept)

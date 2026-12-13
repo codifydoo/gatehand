@@ -131,11 +131,25 @@ The model never shares a job with a write-capable token, and nothing it wrote is
   for all external contributors" (Settings, Actions, General; the default asks only for first-time
   contributors). To review a fork's PR, read it, push its head to a branch here, and open a PR from
   that branch.
-- **Untrusted text.** Issue text is framed as data, stripped of invisible format characters, and
-  only writers' comments reach the model. Text the bot posts has `@mentions` and `<!--` neutralised.
+- **Untrusted text.** Issue text is framed as data and stripped of invisible format characters. The
+  body and comments are what GitHub *shows* of them: GitHub renders each one and only the visible text
+  is kept, so nothing GitHub hides from the person who applied `agent:ready` (HTML comments, reference
+  definitions, attribute values, link titles, alt text, math or diagram sources) reaches the model. A
+  link's URL is kept after its text (GitHub shows it on hover). A failed render fails the run rather
+  than fall back to the raw text. The same goes for review text and the PR description in the fixer's
+  task (not CI logs). Only writers' comments reach the
+  model, and the coder posts the exact task it was given on the issue, folded, so you can compare.
+  Text the bot posts has `@mentions` and `<!--` neutralised.
 - **Trust anchored on a person.** The coder takes an issue only if the latest `agent:ready` a person
   applied came from someone with write access, and nobody without write access edited it since.
-  Inbox commands count only from `AGENT_OWNER_LOGIN`.
+  Inbox commands count only from `AGENT_OWNER_LOGIN`. A stop a writer set stands until a writer or the
+  bot lifts it: the triage role can remove labels without write access, so a removal of `agent:hold`
+  (and, for the fixer, of `agent:blocked` or `agent:needs-human`) by anyone else is ignored by the
+  coder's pick, the fixer and the merge gate. The sweep acts on a lock only when the bot added its
+  label for that lock's run, so a label someone else added never re-queues an issue.
+- **The bot is the App, not its name.** The bot is recognised only as `<slug>[bot]` or `app/<slug>`,
+  which no user account can hold. gh spells the App's comment author as the bare `<slug>`, an
+  ordinary login; those comments are confirmed through the REST API before they count as the bot's.
 
 Residual risks you accept by running this:
 
@@ -222,8 +236,13 @@ git fetch origin main && git push origin origin/main:agent-runner
   when, on its current head: the agents are on and no breaker is tripped; it is the bot's, open, not
   a draft, mergeable, and carries none of `agent:hold`, `agent:blocked`, `agent:needs-human`,
   `agent:fixing`, `agent:allow-protected`; the latest removal of `agent:hold`, reopen and addition of
-  `agent:pr` were each by the bot or a writer; every `requiredChecks` entry and `agent pr guard` passed;
-  the newest review verdict (by `claude[bot]` or a writer) is Approve and newer than the head; no
+  `agent:pr` were each by the bot or a writer; every `requiredChecks` entry and `agent pr guard` passed
+  in this PR's own check suites on the head (a commit that is also another PR's head carries that
+  PR's runs, which do not count, and an Actions suite counts only when a workflow run of this
+  repository made it, so a fork's PR from a branch of the same name lends none); the newest review verdict (by `claude[bot]` or a writer) is
+  Approve and newer than the head reached this PR, dated by those same suites, and `claude[bot]`'s
+  names the head SHA itself (the review workflow writes the commit it checked out on the line under
+  the review marker; a review of an earlier head, or one naming none, is stale); no
   changed file is protected or in `humanPaths`; and the head contains the default branch's tip. A
   branch that is only behind is updated by the gate, at most once per head and never on top of its
   own update: the head that update made (or one a person merged the base into when the gate asked)
@@ -298,7 +317,9 @@ the details.
 - **`untrusted-change`:** someone without write access changed the issue after the label. Read the
   change, re-apply `agent:ready` yourself, then `/rerun coder #N`.
 - **An issue stuck in `agent:in-progress`:** the hourly sweep frees it once the lock expires and its
-  run has ended. To free it sooner, swap the label back to `agent:ready` yourself.
+  run has ended. To free it sooner, swap the label back to `agent:ready` yourself. The sweep leaves it
+  alone, saying why in its log, when the label was not added by the bot for the newest lock's run (a
+  triage account added it, say) or the lock is older than the 1st of last month: those need you.
 - **An agent PR that is green but not merged:** the newest "Agent merge" run's summary lists every
   reason it is waiting.
 - **A requested review that never posted:** a dispatched review run can end green without a review.

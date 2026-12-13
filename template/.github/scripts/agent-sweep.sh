@@ -33,8 +33,11 @@
 # Only the bot's own lock comments count, and only the bot's own PRs: author: the agent bot,
 # label agent:pr, and the outbox's `<!-- agent-run:coder run=R issue=N -->` footer for THIS issue
 # in the PR's body. Anyone who can comment could otherwise paste a lock, and a comment that mentions
-# an issue on any agent PR adds that PR to the issue's timeline. Issues on `agent:hold` are never
-# touched. Each part runs even when another failed; the exit code is 1 when any part failed, so a
+# an issue on any agent PR adds that PR to the issue's timeline. Nor does the label alone count: the
+# triage role can add `agent:in-progress` or `agent:fixing`, so a lock is acted on only when the
+# newest addition of its label is the bot's, made for that lock's run (lock_label_own), and only when
+# the lock is recent enough for its ledger row to be read (ledger_window_start). Issues on
+# `agent:hold` are never touched. Each part runs even when another failed; the exit code is 1 when any part failed, so a
 # broken sweep shows red.
 #
 # Usage: agent-sweep.sh run | locks | claims | fixes | prs | breaker
@@ -57,15 +60,80 @@ BOT="$(policy '.botLogin')"
 
 # --- locks -------------------------------------------------------------------------------------------
 
-# last_lock <issue>: the newest lock comment the BOT wrote, as "run attempt expires role run_attempt"
-# (run_attempt is empty on a lock written before it existed), or nothing.
+# bot_markers <issue-or-pr> <ERE>: the last match of <ERE> in each comment the BOT wrote, oldest first,
+# as "<created_at> <match>" lines. One line per comment: the body's line ends become spaces.
+bot_markers() {
+  local rows line m
+  rows="$(gh api --paginate "repos/${GH_REPO}/issues/$1/comments?per_page=100" \
+    --jq '.[] | select(.user.login == "'"${BOT}"'") | "\(.created_at) \(.body // "" | gsub("[\r\n]"; " "))"')" || return 1
+  while IFS= read -r line; do
+    m="$(grep -oE "$2" <<<"${line#* }" | tail -1)"
+    [[ -n "${m}" ]] && printf '%s %s\n' "${line%% *}" "${m}"
+  done <<<"${rows}"
+  return 0
+}
+
+# last_lock <issue>: the newest lock comment the BOT wrote, as "run attempt expires role at
+# run_attempt" (at: when the comment was posted; run_attempt is empty on a lock written before it
+# existed), or nothing.
 last_lock() {
-  local bodies m
-  bodies="$(gh api --paginate "repos/${GH_REPO}/issues/$1/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"${BOT}\") | .body")" || return 1
-  m="$(grep -oE '<!-- agent:lock role=[a-z]+ run=[0-9]+ attempt=[0-9]+ expires=[0-9TZ:-]+( run_attempt=[0-9]+)? -->' <<<"${bodies}" | tail -1)"
+  local m
+  m="$(bot_markers "$1" '<!-- agent:lock role=[a-z]+ run=[0-9]+ attempt=[0-9]+ expires=[0-9TZ:-]+( run_attempt=[0-9]+)? -->')" || return 1
+  m="$(tail -1 <<<"${m}")"
   [[ -n "${m}" ]] || return 0
-  sed -E 's/.* role=([a-z]+) run=([0-9]+) attempt=([0-9]+) expires=([0-9TZ:-]+)( run_attempt=([0-9]+))? -->.*/\2 \3 \4 \1 \6/' <<<"${m}"
+  sed -E 's/^([^ ]+) .* role=([a-z]+) run=([0-9]+) attempt=([0-9]+) expires=([0-9TZ:-]+)( run_attempt=([0-9]+))? -->.*/\3 \4 \5 \2 \1 \7/' <<<"${m}"
+}
+
+# LOCK_LABEL_SLACK: how long before its lock comment a run's own label may have been added (seconds).
+# The label is added, then the lock posted, in the same step; ten minutes is far more than that takes.
+LOCK_LABEL_SLACK=600
+
+# lock_label_own <issue-or-pr> <label> <lock-at>: exit 0 when the newest `labeled` event for <label>
+# is the agent bot's and belongs to the newest lock: at or before the lock comment, posted right after
+# it, and at most LOCK_LABEL_SLACK seconds earlier. The label is what makes the sweep act, and the
+# triage role can add labels: a label anyone else added, or the bot added for some other run, never
+# leads to a relabel, a comment, a ledger row or a breaker step. Anchored on the comment rather than
+# on `expires`, so a change to lockTtlMinutes while a lock is live does not matter. Prints why not
+# and exits 1; exit 2 when the timeline cannot be read.
+lock_label_own() {
+  local ev who at from
+  ev="$(gh api --paginate "repos/${GH_REPO}/issues/$1/timeline?per_page=100" \
+    --jq '.[] | select(.event == "labeled" and .label.name == "'"$2"'") | "\(.actor.login // "")|\(.created_at)"')" || return 2
+  ev="$(tail -1 <<<"${ev}")"
+  [[ -n "${ev}" ]] || { echo "no event shows who added $2"; return 1; }
+  IFS='|' read -r who at <<<"${ev}"
+  is_agent_bot "${who}" || { echo "$2 was added by ${who:-a deleted account}, not by the agent bot"; return 1; }
+  from="$(jq -rn --arg t "$3" --argjson s "${LOCK_LABEL_SLACK}" '($t | fromdateiso8601) - $s | todateiso8601')" \
+    || { echo "the lock's time '$3' is unreadable"; return 1; }
+  if [[ "${at}" > "$3" || "${at}" < "${from}" ]]; then
+    echo "$2 was added at ${at}, not by the run of the newest lock (posted at $3)"
+    return 1
+  fi
+}
+
+# ledger_window_start: the first instant ledger_row reads, the 1st of last month at 00:00 UTC. A lock
+# posted before it may have a row ledger_row cannot see; acting on it would write a second one.
+ledger_window_start() {
+  jq -rn --argjson e "$(agent_now_epoch)" \
+    '($e | strftime("%Y-%m-01T00:00:00Z") | fromdateiso8601) - 86400 | strftime("%Y-%m-01T00:00:00Z")'
+}
+
+# lock_refusal <issue-or-pr> <label> <lock-at>: why the sweep must leave this lock alone, or nothing:
+# its label is not its own (lock_label_own), or it is older than the ledger window. Exit 2 when that
+# cannot be read.
+lock_refusal() {
+  local why rc
+  why="$(lock_label_own "$1" "$2" "$3")"
+  rc=$?
+  case "${rc}" in
+    0) ;;
+    1) printf '%s\n' "${why}"; return 0 ;;
+    *) return 2 ;;
+  esac
+  if [[ "$3" < "$(ledger_window_start)" ]]; then
+    echo "the lock was posted at $3, before the ledger the sweep reads (from $(ledger_window_start))"
+  fi
+  return 0
 }
 
 # run_state <run-id>: "status conclusion started_at" from the Actions API; "gone" for a 404 (the run
@@ -123,7 +191,7 @@ write_sweep_row() {
        model: $model, turns: null, duration_ms: null, cost_usd: null,
        started_at: (if $started == "" then $ended else $started end), ended_at: $ended}')"
   bash "${SCRIPT_DIR}/agent-ledger.sh" append "${row}" >/dev/null || agent_log "sweep: ledger append failed"
-  tripped="$(bash "${SCRIPT_DIR}/agent-ledger.sh" breaker-record "${role}" "${outcome}" "${run}" \
+  tripped="$(bash "${SCRIPT_DIR}/agent-ledger.sh" breaker-record "${role}" "${outcome}" "${run}${ra:+.${ra}}" \
     "sweep:${run}:${ra}:$(jq -r .ended_at <<<"${row}")")" \
     || agent_log "sweep: breaker update failed"
   if [[ "${tripped}" == tripped ]]; then
@@ -135,11 +203,11 @@ write_sweep_row() {
 
 # sweep_one_lock <issue>: prints what it did, one line.
 sweep_one_lock() {
-  local issue="$1" lock run attempt expires role ra state status conclusion started max now have \
-    plan add remove kind body reason row lrc prs pr outcome counted
+  local issue="$1" lock run attempt expires role at ra state status conclusion started max now have \
+    plan add remove kind body reason row lrc prs pr outcome counted why
   lock="$(last_lock "${issue}")" || { echo "#${issue}: comments unreadable, left alone"; return 1; }
   if [[ -z "${lock}" ]]; then echo "#${issue}: agent:in-progress with no lock by the bot, left alone"; return 0; fi
-  read -r run attempt expires role ra <<<"${lock}"
+  read -r run attempt expires role at ra <<<"${lock}"
   now="$(agent_iso)"
   if [[ ! "${expires}" < "${now}" ]]; then echo "#${issue}: lock of run ${run} holds until ${expires}"; return 0; fi
   state="$(run_state "${run}")" || { echo "#${issue}: run ${run} unreadable, left alone"; return 1; }
@@ -152,6 +220,8 @@ sweep_one_lock() {
   have="$(gh issue view "${issue}" --json labels --jq '.labels[].name')" || { echo "#${issue}: labels unreadable"; return 1; }
   grep -Fxq agent:in-progress <<<"${have}" || { echo "#${issue}: released meanwhile"; return 0; }
   if grep -Fxq agent:hold <<<"${have}"; then echo "#${issue}: on agent:hold, left alone"; return 0; fi
+  why="$(lock_refusal "${issue}" agent:in-progress "${at}")" || { echo "#${issue}: timeline unreadable, left alone"; return 1; }
+  if [[ -n "${why}" ]]; then echo "#${issue}: ${why}; left alone"; return 0; fi
 
   ROLE="${role}"
   max="$(policy ".roles[\"${role}\"].maxAttemptsPerIssue")"
@@ -325,19 +395,18 @@ sweep_grace_refs() {
 # --- fix locks ---------------------------------------------------------------------------------------
 
 # last_fix_lock <pr>: the newest fix-lock comment the BOT wrote on the PR, as
-# "kind n run sha source expires run_attempt" (run_attempt is empty on a lock written before it
-# existed), or nothing.
+# "kind n run sha source expires at run_attempt" (at: when the comment was posted; run_attempt is
+# empty on a lock written before it existed), or nothing.
 last_fix_lock() {
-  local bodies m
-  bodies="$(gh api --paginate "repos/${GH_REPO}/issues/$1/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"${BOT}\") | .body")" || return 1
-  m="$(grep -oE '<!-- agent:fix-lock kind=[a-z]+ n=[0-9]+ run=[0-9]+ sha=[0-9a-f]+ source=[a-z0-9-]+ expires=[0-9TZ:-]+( run_attempt=[0-9]+)? -->' <<<"${bodies}" | tail -1)"
+  local m
+  m="$(bot_markers "$1" '<!-- agent:fix-lock kind=[a-z]+ n=[0-9]+ run=[0-9]+ sha=[0-9a-f]+ source=[a-z0-9-]+ expires=[0-9TZ:-]+( run_attempt=[0-9]+)? -->')" || return 1
+  m="$(tail -1 <<<"${m}")"
   [[ -n "${m}" ]] || return 0
-  sed -E 's/.* kind=([a-z]+) n=([0-9]+) run=([0-9]+) sha=([0-9a-f]+) source=([a-z0-9-]+) expires=([0-9TZ:-]+)( run_attempt=([0-9]+))? -->.*/\1 \2 \3 \4 \5 \6 \8/' <<<"${m}"
+  sed -E 's/^([^ ]+) .* kind=([a-z]+) n=([0-9]+) run=([0-9]+) sha=([0-9a-f]+) source=([a-z0-9-]+) expires=([0-9TZ:-]+)( run_attempt=([0-9]+))? -->.*/\2 \3 \4 \5 \6 \7 \1 \9/' <<<"${m}"
 }
 
 sweep_one_fix() {
-  local pr="$1" lock kind n run src expires ra state status conclusion started have issue
+  local pr="$1" lock kind n run src expires at ra state status conclusion started have issue why
   lock="$(last_fix_lock "${pr}")" || { echo "#${pr}: comments unreadable, left alone"; return 1; }
   if [[ -z "${lock}" ]]; then
     # Preflight adds the label before it posts the lock, and a run cancelled in between leaves the
@@ -347,7 +416,7 @@ sweep_one_fix() {
     echo "#${pr}: agent:fixing with no fix lock by the bot and no fixer run going: unlocked"
     return 0
   fi
-  read -r kind n run _ src expires ra <<<"${lock}"
+  read -r kind n run _ src expires at ra <<<"${lock}"
   if [[ ! "${expires}" < "$(agent_iso)" ]]; then echo "#${pr}: fix lock of run ${run} holds until ${expires}"; return 0; fi
   state="$(run_state "${run}")" || { echo "#${pr}: run ${run} unreadable, left alone"; return 1; }
   read -r status conclusion started <<<"${state}"
@@ -355,6 +424,8 @@ sweep_one_fix() {
   have="$(gh api "repos/${GH_REPO}/issues/${pr}/labels?per_page=100" --jq '.[].name')" || { echo "#${pr}: labels unreadable"; return 1; }
   grep -Fxq agent:fixing <<<"${have}" || { echo "#${pr}: released meanwhile"; return 0; }
   if grep -Fxq agent:hold <<<"${have}"; then echo "#${pr}: on agent:hold, left alone"; return 0; fi
+  why="$(lock_refusal "${pr}" agent:fixing "${at}")" || { echo "#${pr}: timeline unreadable, left alone"; return 1; }
+  if [[ -n "${why}" ]]; then echo "#${pr}: ${why}; left alone"; return 0; fi
   ledger_row "${run}" "${n}" "" "${ra}" >/dev/null
   case $? in
     0)

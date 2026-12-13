@@ -138,8 +138,9 @@ cmd_gate() {
 # The jq definitions every eligibility check shares. Input: one issue from `gh issue view/list
 # --json number,state,title,body,labels,createdAt,comments`.
 # Only the bot's lock comments count as attempts; anyone who can comment could otherwise use up an
-# issue's attempts by pasting the marker. gh spells an App author `app/<slug>` or `<slug>`
-# (AGENT_BOT_SLUG comes from agent-lib.sh). A lock whose run never reached the model is voided by
+# issue's attempts by pasting the marker. The input comes through gh_issue_marked (agent-lib.sh),
+# which spells the bot's own comments `<slug>[bot]`; the bare `<slug>` gh gives a Bot's comment is a
+# login a person could hold, so it is never the bot here. A lock whose run never reached the model is voided by
 # the bot's own `<!-- agent:no-attempt run=R run_attempt=T -->` (finalize, infra_failure); a person's
 # copy of that marker voids nothing. It voids only the lock of the same run and run attempt, so a
 # re-run ("Re-run all jobs" keeps the run id) is counted apart from its first attempt; a lock or
@@ -156,7 +157,7 @@ cmd_gate() {
 JQ_ISSUE_DEFS='
   def names: [.labels[]?.name];
   def has($l): (names | index($l)) != null;
-  def by_bot: ((.author.login // "") as $a | ($a == "'"${AGENT_BOT_SLUG}"'" or $a == "app/'"${AGENT_BOT_SLUG}"'" or $a == "'"${AGENT_BOT_SLUG}"'[bot]"));
+  def by_bot: ((.author.login // "") as $a | ($a == "app/'"${AGENT_BOT_SLUG}"'" or $a == "'"${AGENT_BOT_SLUG}"'[bot]"));
   def voided: [.comments[]? | select(by_bot) | (.body // "")
     | capture("<!-- agent:no-attempt run=(?<r>[0-9A-Za-z]+)(?: run_attempt=(?<t>[0-9]+))? -->")];
   def same_attempt($a; $b): ($a // "") == "" or ($b // "") == "" or $a == $b;
@@ -329,7 +330,7 @@ labeler_trusted() {
 # whose author lacks write access, and this checks again rather than trusting the comment.
 triage_fast_tracked() {
   local issue="$1" json author created
-  json="$(gh issue view "${issue}" --json author,createdAt,comments)" || return 1
+  json="$(gh_issue_marked view "${issue}" --json number,author,createdAt,comments)" || return 1
   jq -e "${JQ_ISSUE_DEFS}"'[.comments[]? | select(by_bot and ((.body // "") | contains("<!-- agent-triage:fast-track -->")))] | length > 0' \
     <<<"${json}" >/dev/null || return 1
   author="$(jq -r '.author.login // ""' <<<"${json}")"
@@ -352,7 +353,7 @@ triage_fast_tracked() {
 #                            request widen its reach.
 cmd_snapshot() {
   local issue="$1" out="$2" since="$3" json who list="" at
-  json="$(gh issue view "${issue}" --json number,title,body,labels,author,comments,createdAt)" || return 1
+  json="$(gh_issue_marked view "${issue}" --json number,title,body,labels,author,comments,createdAt)" || return 1
   while IFS= read -r who; do
     [[ -n "${who}" ]] || continue
     if actor_trusted "${who}"; then list+="${list:+,}${who}"; fi
@@ -369,6 +370,33 @@ cmd_snapshot() {
     [[ -n "${at}" && "${at}" < "${since}" ]] && since="${at}"
     content_untouched_since "${issue}" "${since}" || return 1
   fi
+}
+
+# cmd_show_task <issue> <task-file>: the task file the coder will read, posted on the issue as one bot
+# comment, so the person who vouched for the issue can see the exact text the model gets and any gap
+# between what GitHub showed them and what it reads (agent-visible-text.py keeps only what GitHub
+# shows). Informational: a failed post is logged, never fatal. The `<!-- agent-task run=R -->`
+# marker keeps it out of the next task (agent-sanitize-input.sh). The fence is longer than any run of
+# backticks in the task, so the text cannot close it; inside it GitHub links no mention or reference.
+# Capped at maxCommentBytes; the run's agent-task artifact holds the whole file.
+cmd_show_task() {
+  local issue="$1" task="$2" body fence max
+  [[ -s "${task}" ]] || return 0
+  max="$(policy '.maxCommentBytes')"
+  if ! [[ "${max}" =~ ^[0-9]+$ ]] || ((max < 2000)); then max=2000; fi
+  fence="$(python3 -I -c 'import re, sys; print("`" * max([3] + [len(r) + 1 for r in re.findall(r"`+", sys.stdin.read())]))' <"${task}")" \
+    || { agent_log "show-task: could not read the task"; return 0; }
+  body="$(mktemp)"
+  {
+    printf '<!-- agent-task run=%s -->\n' "${RUN_ID:-local}"
+    printf '<details><summary>The task the coder agent was given, exactly as it reads it</summary>\n\n'
+    printf '%s text\n' "${fence}"
+    agent_cap $((max - 1000)) <"${task}"
+    printf '\n%s\n\n</details>\n' "${fence}"
+  } >"${body}"
+  gh issue comment "${issue}" --body-file "${body}" >/dev/null || agent_log "show-task: comment on #${issue} failed"
+  rm -f "${body}"
+  return 0
 }
 
 # explicit_ok <issue-json>: a dispatch that names an issue is the owner's choice, so only hard
@@ -522,7 +550,7 @@ claim_and_recheck() {
   [[ "${rc}" -eq 0 ]] || return "${rc}"
   # The list the pick ranked is from before the claim: another run may have taken, finished and
   # released this issue since. Read it again, and count its attempts from the fresh comments.
-  if ! json="$(gh issue view "${issue}" --json number,state,title,body,labels,createdAt,comments)"; then
+  if ! json="$(gh_issue_marked view "${issue}" --json number,state,title,body,labels,createdAt,comments)"; then
     release_claim "${issue}"
     return 2
   fi
@@ -553,7 +581,7 @@ cmd_pick() {
   [[ "$(coder_parallelism)" -gt 1 && "${ROLE}" == coder ]] && claiming=1
   if [[ -n "${want}" ]]; then
     [[ "${want}" =~ ^[0-9]+$ ]] || { agent_log "pick: '${want}' is not an issue number"; output issue ""; return 0; }
-    json="$(gh issue view "${want}" --json number,state,title,body,labels,createdAt,comments)" || return 1
+    json="$(gh_issue_marked view "${want}" --json number,state,title,body,labels,createdAt,comments)" || return 1
     why="$(explicit_ok "${json}")"
     if [[ -n "${why}" ]]; then
       agent_log "pick: #${want} cannot be taken: ${why}"
@@ -577,7 +605,7 @@ cmd_pick() {
     fi
     n="${want}"
   else
-    json="$(gh issue list --state open --label agent:ready --limit 100 \
+    json="$(gh_issue_marked list --state open --label agent:ready --limit 100 \
       --json number,state,title,body,labels,createdAt,comments)" || return 1
     # Candidates in pick order; the first that no merged PR already references and whose label
     # came from a trusted hand wins. A merged PR naming the issue usually means it is fixed on main
@@ -669,7 +697,7 @@ kick_slots() {
   # The issues the pick could take: its own skip rules (held or locked, no acceptance section,
   # every location closed to an agent, attempts used up, …), so a queue of issues it would skip starts no runs. The trust and merged-PR
   # checks need more calls per issue and stay the pick's.
-  ready="$(gh issue list --state open --label agent:ready --limit 100 \
+  ready="$(gh_issue_marked list --state open --label agent:ready --limit 100 \
     --json number,state,title,body,labels,createdAt,comments)" \
     || { agent_log "kick: could not list agent:ready issues"; return 1; }
   ready="$(jq -r --argjson max "$(policy '.roles.coder.maxAttemptsPerIssue')" --argjson res "$(closed_path_res)" "${JQ_ISSUE_DEFS}"'
@@ -823,7 +851,7 @@ REVIEW_MAX_RETRIES=2
 # REVIEW_MAX_RETRIES times per head; then the agent inbox gets one `review` request for the head,
 # and the PR waits for a person. Without [again], a head is requested once.
 request_review() {
-  local pr="$1" sha="$2" why="$3" again="${4:-}" marker times n last age review at who upd seen runs body
+  local pr="$1" sha="$2" why="$3" again="${4:-}" marker times n last age review at who upd seen runs body rf reviewed
   marker="<!-- agent-review-dispatched sha=${sha} -->"
   times="$(pr_bot_marker_times "${pr}" "${marker}")" || return 1
   n="$(grep -c . <<<"${times}")"
@@ -834,16 +862,19 @@ request_review() {
       echo "#${pr}: a review of ${sha:0:9} was already requested"
       return 0
     fi
-    # Answered: a trusted review posted after the request and, for the review bot's, never edited
-    # and written by a job that started after the request. A review whose job started earlier (one
-    # queued ahead of it on the review pool, of an older head) is no answer, and the gate reads it
-    # as stale too.
-    review="$(newest_review "${pr}")" || { echo "#${pr}: a review of ${sha:0:9} was requested at ${last}, and the reviews are unreadable"; return 1; }
+    # Answered: a trusted review posted after the request and, for the review bot's, never edited,
+    # of this head (review_head), and written by a job that started after the request. A review
+    # whose job started earlier (one queued ahead of it on the review pool, of an older head) is no
+    # answer, and the gate reads it as stale too.
+    rf="$(mktemp)"
+    review="$(REVIEW_BODY_FILE="${rf}" newest_review "${pr}")" || { rm -f "${rf}"; echo "#${pr}: a review of ${sha:0:9} was requested at ${last}, and the reviews are unreadable"; return 1; }
+    reviewed="$(review_head "${rf}")"
+    rm -f "${rf}"
     read -r _ at who upd <<<"${review}"
     if [[ -n "${review}" && "${at}" > "${last}" ]]; then
       if [[ "${who}" == "$(policy '.reviewBotLogin')" ]]; then
         seen=none
-        if [[ "${upd:-${at}}" == "${at}" ]]; then
+        if [[ "${upd:-${at}}" == "${at}" && "${reviewed}" == "${sha}" ]]; then
           seen="$(review_attribution "${pr}" "${at}" "${last}")" || { echo "#${pr}: a review of ${sha:0:9} was requested at ${last}, and the review runs are unreadable"; return 1; }
         fi
       else
@@ -944,6 +975,16 @@ newest_review() {
     printf '%s %s %s %s\n' "${id}" "${at}" "${who}" "${upd:-${at}}"
     return 0
   done < <(sort -k2,2r -k1,1nr <<<"${rows}")
+}
+
+# review_head <body-file>: the head SHA a review-bot review says it saw, or nothing. The post-review
+# job (claude-code-review.yml) writes it on the line under the marker, from the commit the review
+# job checked out, and drops the same line from the model's text: only that place counts. A
+# writer's review carries none; the head's push time is what dates theirs.
+review_head() {
+  tr -d '\r' <"$1" | awk -v m="$(policy '.reviewMarker')" '
+    NR == 1 && $0 != m { exit }
+    NR == 2 { if ($0 ~ /^<!-- verify-pr-head sha=[0-9a-f]+ -->$/ && length($0) == 68) { sub(/^<!-- verify-pr-head sha=/, ""); sub(/ -->$/, ""); print } exit }'
 }
 
 # review_runs <pr> [since-iso]: the Claude review runs of the PR (claude-code-review.yml's run-name is
@@ -1181,22 +1222,64 @@ markdown_verdict() {
   verdict_word "${line}"
 }
 
-# head_pushed_at <sha>: when the commit reached GitHub: the earliest check suite created for it,
-# which a commit's own dates (set by whoever made it, the agent included) cannot move. The
-# committer date when no suite exists yet.
+# pr_head_suites <sha> <pr> <head-ref>: the commit's check suites created for this PR's head, as
+# "id created_at app" lines: those whose head_branch is the PR's head ref, or refs/pull/<pr>/head
+# (GitHub tags a pull_request run either way). A commit can be the head of other branches too (one
+# agent PR fast-forwarded to a commit another pushed), and their suites, their times and their
+# check runs, say nothing about this PR. A fork's PR from a branch of the same name, opened on the
+# same commit, gets suites here tagged with that bare name too, and its workflows come from the base
+# branch it picked: an Actions suite counts only when a workflow run of this repository's own head
+# made it (a run names its head repository; a suite does not). Exit 1 when either cannot be read.
+pr_head_suites() {
+  local rows ours
+  # The branch is matched here, not pasted into the jq program: a ref name may hold a quote.
+  rows="$(gh api --paginate "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" \
+    --jq '.check_suites[] | [.id, .created_at, (.app.slug // ""), (.head_branch // "")] | @tsv')" || return 1
+  ours="$(gh api --paginate "repos/${GH_REPO}/actions/runs?head_sha=$1&per_page=100" \
+    --jq '.workflow_runs[] | [.check_suite_id, (.head_repository.full_name // "")] | @tsv')" || return 1
+  ours="$(awk -F '\t' -v r="${GH_REPO}" 'tolower($2) == tolower(r) { print $1 }' <<<"${ours}" | tr '\n' ' ')"
+  awk -F '\t' -v a="$3" -v b="refs/pull/$2/head" -v ids="${ours}" '
+    BEGIN { n = split(ids, x, " "); for (i = 1; i <= n; i++) own[x[i]] = 1 }
+    $4 != "" && ($4 == a || $4 == b) && ($3 != "github-actions" || ($1 in own)) { print $1 " " $2 " " $3 }' <<<"${rows}"
+}
+
+# head_pushed_at <sha> [<pr> <head-ref>]: when the commit reached GitHub: the earliest check suite
+# created for it, which a commit's own dates (set by whoever made it, the agent included) cannot
+# move. With a PR, only the suites of that PR's head (pr_head_suites), and exit 3 when it has none
+# yet: the seconds after a push, before any workflow of it has started, are exactly when a time
+# borrowed from another branch, or the committer date, would date an older review as newer. Without
+# a PR, the committer date when no suite exists yet.
 head_pushed_at() {
-  local at forced owner="${GH_REPO%%/*}" repo="${GH_REPO#*/}"
-  at="$(gh api "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" --jq '[.check_suites[].created_at] | min // empty')" || return 1
-  # A force-push back to an older SHA makes it the head again without a new check suite, so its
-  # first suite's time is long before it came back: the PR's latest force-push TO this SHA counts.
-  if [[ -n "${2:-}" ]]; then
-    forced="$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:100){nodes{... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}}}}' \
-      -f o="${owner}" -f r="${repo}" -F n="$2" \
-      --jq "[.data.repository.pullRequest.timelineItems.nodes[]? | select(.afterCommit.oid == \"$1\") | .createdAt] | max // empty")" || return 1
-    if [[ -n "${forced}" && ( -z "${at}" || "${forced}" > "${at}" ) ]]; then at="${forced}"; fi
+  local at forced suites last to owner="${GH_REPO%%/*}" repo="${GH_REPO#*/}"
+  if [[ -z "${2:-}" ]]; then
+    at="$(gh api "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" --jq '[.check_suites[].created_at] | min // empty')" || return 1
+    [[ -n "${at}" ]] || at="$(gh api "repos/${GH_REPO}/commits/$1" --jq '.commit.committer.date')" || return 1
+    [[ -n "${at}" ]] || return 1
+    printf '%s\n' "${at}"
+    return 0
   fi
-  [[ -n "${at}" ]] || at="$(gh api "repos/${GH_REPO}/commits/$1" --jq '.commit.committer.date')" || return 1
-  [[ -n "${at}" ]] || return 1
+  [[ -n "${3:-}" ]] || return 1
+  suites="$(pr_head_suites "$1" "$2" "$3")" || return 1
+  at="$(awk 'NF { print $2 }' <<<"${suites}" | sort | head -1)"
+  [[ -n "${at}" ]] || return 3
+  # The head may have left this SHA and come back since its first suite: only a force-push moves a
+  # branch off a commit and back, so with none after that suite it holds. If the latest force-push
+  # (to any SHA) came later: when it went TO this SHA, it is when the head came back (a force-push
+  # back to an older SHA starts no new suite); when it went elsewhere, the head came back by a
+  # later push, which the first of this PR's suites created after that force-push dates, and none
+  # yet is undated.
+  forced="$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:100){nodes{... on HeadRefForcePushedEvent{createdAt afterCommit{oid}}}}}}}' \
+    -f o="${owner}" -f r="${repo}" -F n="$2" \
+    --jq '[.data.repository.pullRequest.timelineItems.nodes[]? | select(.createdAt != null)] | sort_by(.createdAt) | last // empty | "\(.createdAt) \(.afterCommit.oid // "")"')" || return 1
+  read -r last to <<<"${forced}"
+  if [[ -n "${last:-}" && "${last}" > "${at}" ]]; then
+    if [[ "${to}" == "$1" ]]; then
+      at="${last}"
+    else
+      at="$(awk -v f="${last}" 'NF && $2 > f { print $2 }' <<<"${suites}" | sort | head -1)"
+      [[ -n "${at}" ]] || return 3
+    fi
+  fi
   printf '%s\n' "${at}"
 }
 
@@ -1390,7 +1473,7 @@ cmd_finalize() {
     agent_log "finalize: the run never reached the model; no breaker step"
   else
     # The key is this finalize's (its row's ended_at), the same on every retry of the write.
-    tripped="$(bash "${SCRIPT_DIR}/agent-ledger.sh" breaker-record "${ROLE}" "${outcome}" "${RUN_ID:-local}" \
+    tripped="$(bash "${SCRIPT_DIR}/agent-ledger.sh" breaker-record "${ROLE}" "${outcome}" "${RUN_ID:-local}${ra:+.${ra}}" \
       "${RUN_ID:-local}:${ra}:$(jq -r .ended_at <<<"${row}")")" \
       || agent_log "finalize: breaker update failed"
   fi
@@ -1421,9 +1504,10 @@ main() {
     pick) cmd_pick "$@" ;;
     lock) cmd_lock "$@" ;;
     snapshot) cmd_snapshot "$@" ;;
+    show-task) cmd_show_task "$@" ;;
     finalize) cmd_finalize ;;
     kick) cmd_kick ;;
-    *) agent_log "usage: agent-state.sh gate|pick|lock|snapshot|finalize|kick"; return 2 ;;
+    *) agent_log "usage: agent-state.sh gate|pick|lock|snapshot|show-task|finalize|kick"; return 2 ;;
   esac
 }
 

@@ -9,11 +9,16 @@
 #   - the latest removal of agent:hold, reopen, and addition of agent:pr on the PR's timeline were
 #     each by the agent bot or a person with write access: a writer's stop stands until one lifts it;
 #   - every policy.requiredChecks check run, and `agent pr guard`, is `success` on the head SHA,
-#     from GitHub Actions, in its latest run (the commit's check runs, not a PR summary);
+#     from GitHub Actions, in its latest run in a check suite of THIS PR's head (head_branch is its
+#     head ref or refs/pull/N/head, and for an Actions suite, made by a workflow run of this
+#     repository: a fork's PR from a branch of the same name tags its suite with that name too): a
+#     commit that is also another PR's head carries that PR's runs;
 #   - the newest Claude review (a `<!-- verify-pr-review -->` comment by the review bot or a person
-#     with write access) says Approve, is newer than the head reached GitHub, and, for the review
-#     bot's, was written by a review job that STARTED after that (a review that began on the old head
-#     and posted after a push saw the old diff); and no review of the PR is still queued or running;
+#     with write access) says Approve, is newer than the head reached this PR (its own check suites
+#     on the head, never another branch's), and, for the review bot's, names the head SHA as the one
+#     it reviewed (the line the post-review job writes under the marker) and was written by a review
+#     job that STARTED after the push (a review that began on the old head and posted after a push
+#     saw the old diff); and no review of the PR is still queued or running;
 #   - no changed file is protected (.github/agents/protected-paths.txt) or in policy.humanPaths;
 #   - the head contains main's CURRENT tip (the compare API's behind_by is 0), so the checks and the
 #     review saw what main will hold. Decided 2026-11-06 instead of a strict ruleset, which would
@@ -74,7 +79,7 @@ pr_blockers() {
   jq -r --arg slug "${AGENT_BOT_SLUG}" --arg base "$(policy '.baseBranch')" '
     def has($l): ([.labels[]?.name] | index($l)) != null;
     (if .state != "OPEN" then "not open" else empty end),
-    (if ((.author.login // "") | IN($slug, "app/" + $slug, $slug + "[bot]")) then empty else "not the agent bot'"'"'s PR" end),
+    (if ((.author.login // "") | IN("app/" + $slug, $slug + "[bot]")) then empty else "not the agent bot'"'"'s PR" end),
     (if has("agent:pr") then empty else "no agent:pr label" end),
     (if .isDraft then "a draft" else empty end),
     (if .isCrossRepository then "from a fork" else empty end),
@@ -84,13 +89,19 @@ pr_blockers() {
       | if has($l) then "labelled \($l)" else empty end)' <<<"$1"
 }
 
-# checks_blockers <sha>: each required check (policy.requiredChecks, then `agent pr guard`) whose
-# LATEST GitHub Actions check run on <sha> is not `success`, one a line.
+# checks_blockers <sha> <pr> <head-ref>: each required check (policy.requiredChecks, then `agent pr
+# guard`) whose LATEST GitHub Actions check run on <sha>, in a check suite of this PR's head
+# (pr_head_suites), is not `success`, one a line. Another PR whose head is the same commit has its
+# own suites: its guard and its CI are not this PR's.
 checks_blockers() {
-  local runs name got
-  runs="$(gh api --paginate "repos/${GH_REPO}/commits/$1/check-runs?per_page=100" \
-    --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.id)\t\(.name)\t\(.status)\t\(.conclusion // "none")"')" \
+  local suites runs name got
+  suites="$(pr_head_suites "$1" "$2" "$3")" || { echo "check runs unreadable"; return 0; }
+  # filter=all: the default keeps one run per name across the commit, which can be another PR's.
+  runs="$(gh api --paginate "repos/${GH_REPO}/commits/$1/check-runs?per_page=100&filter=all" \
+    --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.id)\t\(.name)\t\(.status)\t\(.conclusion // "none")\t\(.check_suite.id // "")"')" \
     || { echo "check runs unreadable"; return 0; }
+  runs="$(awk -F '\t' -v ids="$(awk '{ print $1 }' <<<"${suites}" | tr '\n' ' ')" \
+    'BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) own[a[i]] = 1 } ($5 in own)' <<<"${runs}")"
   # No required checks means nothing says CI passed: the gate never takes the review alone.
   [[ "$(policy '(.requiredChecks | type == "array" and length > 0)')" == true ]] \
     || echo "policy.json requiredChecks is empty: list the CI checks that must pass before an agent PR merges"
@@ -100,21 +111,28 @@ checks_blockers() {
   done < <(policy '.requiredChecks[]'; echo 'agent pr guard')
 }
 
-# review_blockers <pr> <head-pushed-at>: why the newest review is not an Approve of this head.
-# Which review job wrote a claude[bot] comment comes from agent-state.sh review_attribution.
+# review_blockers <pr> <head-pushed-at> <sha>: why the newest review is not an Approve of this head.
+# Which review job wrote a claude[bot] comment comes from agent-state.sh review_attribution, and
+# which head it saw from review_head: the review bot's counts only for that exact SHA.
 review_blockers() {
-  local pr="$1" pushed="$2" f review at who upd verdict runs seen
+  local pr="$1" pushed="$2" sha="$3" f review at who upd verdict runs seen reviewed
   f="$(mktemp)"
   if ! review="$(REVIEW_BODY_FILE="${f}" newest_review "${pr}")"; then rm -f "${f}"; echo "reviews unreadable"; return 0; fi
   if [[ -z "${review}" ]]; then rm -f "${f}"; echo "no review yet"; return 0; fi
   read -r _ at who upd <<<"${review}"
   verdict="$(review_verdict <"${f}")"
+  reviewed="$(review_head "${f}")"
   rm -f "${f}"
   [[ "${verdict}" == approve ]] || echo "the newest review says ${verdict}"
   [[ "${at}" > "${pushed}" ]] || echo "the newest review (${at}) is not newer than the head (${pushed})"
   runs="$(review_runs "${pr}" "${pushed}")" || { echo "review runs unreadable"; return 0; }
   if grep -Eq ' (queued|in_progress|waiting|requested|pending)$' <<<"${runs}"; then echo "a review is still running"; fi
   [[ "${who}" == "$(policy '.reviewBotLogin')" ]] || return 0
+  if [[ -z "${reviewed}" ]]; then
+    echo "the newest review does not say which head it saw"
+  elif [[ "${reviewed}" != "${sha}" ]]; then
+    echo "the newest review is of ${reviewed:0:9}, not the head"
+  fi
   # The review bot never edits its review; another PR's review job can edit its comments.
   [[ "${upd:-${at}}" == "${at}" ]] || echo "the newest review was edited after it was posted"
   seen="$(review_attribution "${pr}" "${at}" "${pushed}")" || { echo "review runs unreadable"; return 0; }
@@ -190,7 +208,7 @@ BEHIND_RE='^behind [^ ]+ by [0-9]+ commits$'
 CONFLICT_RE='^mergeable is CONFLICTING$'
 # A review the gate's own update made stale can also read as one no review job wrote (review_runs
 # reads from the day before the push, so an older Approve falls outside it), or as edited.
-STALE_RE='^(no review yet|the newest review \(.*\) is not newer than the head \(.*\)|the newest review was written by a job that started before the head was pushed|no review job of #[0-9]+ wrote the newest review|the newest review was edited after it was posted)$'
+STALE_RE='^(no review yet|the newest review \(.*\) is not newer than the head \(.*\)|the newest review was written by a job that started before the head was pushed|no review job of #[0-9]+ wrote the newest review|the newest review was edited after it was posted|the newest review does not say which head it saw|the newest review is of [0-9a-f]+, not the head)$'
 VERDICT_RE='^the newest review says '
 
 # gate_updated_head <pr> <sha>: exit 0 when <sha> is a branch update the gate made or asked for: a
@@ -228,7 +246,7 @@ review_requested_head() {
 #                                  review nor an update can move it, so a person merges main in
 #   wait: <reasons>                anything else; the reasons are each blocker found
 gate_one() {
-  local pr="$1" json sha pushed blockers others n reasons
+  local pr="$1" json sha pushed blockers others n reasons ref
   json="$(gh pr view "${pr}" --json "${MERGE_PR_FIELDS}")" || { echo "wait: #${pr} unreadable"; return 0; }
   sha="$(jq -r .headRefOid <<<"${json}")"
   blockers="$(pr_blockers "${json}")"
@@ -236,12 +254,14 @@ gate_one() {
   blockers+=$'\n'"$(person_review_blockers "${json}")"
   [[ "${AGENTS_ENABLED:-}" == true ]] || blockers+=$'\nAGENTS_ENABLED is not true'
   blockers+=$'\n'"$(breaker_blockers)"
-  blockers+=$'\n'"$(checks_blockers "${sha}")"
-  if pushed="$(head_pushed_at "${sha}" "${pr}")"; then
-    blockers+=$'\n'"$(review_blockers "${pr}" "${pushed}")"
-  else
-    blockers+=$'\nthe head'"'"'s push time is unreadable'
-  fi
+  ref="$(jq -r .headRefName <<<"${json}")"
+  blockers+=$'\n'"$(checks_blockers "${sha}" "${pr}" "${ref}")"
+  pushed="$(head_pushed_at "${sha}" "${pr}" "${ref}")"
+  case $? in
+    0) blockers+=$'\n'"$(review_blockers "${pr}" "${pushed}" "${sha}")" ;;
+    3) blockers+=$'\nno check suite of this PR is on the head yet' ;;
+    *) blockers+=$'\nthe head'"'"'s push time is unreadable' ;;
+  esac
   blockers+=$'\n'"$(path_blockers "${pr}")"
   blockers+=$'\n'"$(behind_blockers "${sha}")"
   blockers="$(grep -v '^$' <<<"${blockers}")"

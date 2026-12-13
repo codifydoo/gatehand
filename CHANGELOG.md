@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.12.9 (2026-12-13)
+
+- Security: the merge gate could take one PR's Approve, CI and PR guard for another PR's head. It
+  dated the head by the commit's earliest check suite on any branch and read the check runs of the
+  commit, whichever PR made them, so an agent PR fast-forwarded to a commit another agent PR had
+  pushed earlier read its Approve of the old head as a review of the new one, and the other PR's
+  green CI and `agent pr guard` as its own (needs `AGENT_AUTO_MERGE=true`). Now:
+  - the Claude review workflow records the commit it checked out (a step before the PR's own
+    actions and the model run) and the post-review job writes it under the review marker as
+    `<!-- verify-pr-head sha=<sha> -->`, dropping that line from the model's text; the gate, the
+    fixer and the review-retry check count a `claude[bot]` review only for that exact SHA;
+  - the head is dated, and the required checks are read, only from the PR's own check suites on it
+    (`head_branch` its head ref or `refs/pull/N/head`, check runs with `filter=all`); before any
+    exists the head is undated and the gate waits, never falling back to the committer date. A head
+    that a force-push moved off a SHA and a later push brought back is dated by this PR's first
+    suite since that force-push. A writer's review carries no SHA and is still dated against the
+    push, now this PR's own;
+  - a GitHub Actions suite counts as the PR's only when a workflow run of this repository made it:
+    a fork's PR from a branch with the same name, opened on the same commit, tags its suite with
+    that bare name too, and its workflows come from whichever base branch it targets. The fixer
+    likewise takes a CI run (to route, and again in preflight) only when it ran for this
+    repository's head, so such a fork's failed CI no longer becomes an agent PR's fix task;
+  - a review whose marker line carries more text posts with the marker alone on line 1 and the
+    rest under the head line, so its head can be read.
+  Reviews posted before this version name no head, so they no longer count: once updated, open agent
+  PRs wait until a fresh review is posted. The gate asks for one on heads its own update made or the agents
+  already asked a review of; for the rest, dispatch one (`gh workflow run "Claude Code Review" -f
+  pr=<n>`). The outboxes still push a commit that another branch already holds; with the above that
+  no longer lends it the other PR's results. sproobo-v6 can drop `head_shared_fails` from
+  `hooks/lib.sh`.
+  Installed repositories need an update to get it.
+
+## 0.12.8 (2026-12-12)
+
+- Security: a triage account (which can remove labels without write access) could steer the fixer.
+  Its removal of a writer's `agent:hold` released fix dispatch and the push of a pending fix, because
+  the fixer read only the labels a PR has now. The router and preflight now refuse, and publish-fix
+  stops with nothing pushed, unless the latest removal of `agent:hold`, and of `agent:blocked` or
+  `agent:needs-human` (the fixer's own question), was a writer's or the bot's, as the merge gate and
+  the coder's pick already asked; an unreadable timeline refuses too. The merge gate's check is
+  unchanged (it does not read removals of `agent:blocked` or `agent:needs-human`).
+- Security: the sweep took `agent:in-progress` and `agent:fixing` as proof that a run was in flight,
+  so a triage account could add one to a finished issue and have the sweep re-queue it as the bot (and
+  trip the coder breaker with three such issues). It now acts on a lock only when the newest addition
+  of its label is the bot's, made for that lock's run (at or up to ten minutes before the lock
+  comment); otherwise it leaves the issue or PR alone, with no relabel, comment, ledger row or breaker
+  step. It also leaves alone a lock posted before the 1st of last month, whose ledger row it cannot
+  read, instead of writing a second `failed` row. A breaker step for a run already counted is no
+  longer counted again: finalize and the sweep now pass `<run-id>.<run-attempt>`, so a re-run still
+  counts apart.
+- Security: the agent bot was also recognised by its bare App slug, an ordinary login a user account
+  can register. Such an account passed as the bot in `actor_trusted`, the PR guard, `stop_blockers`,
+  `agent:allow-protected`, the dashboard's fixer check and every hook that calls `is_agent_bot`, and
+  its comments counted as the
+  bot's lock, no-attempt and fast-track markers. Only `<slug>[bot]` and `app/<slug>` count now. gh
+  spells the App's comment author as the bare slug, so comment reads go through `gh_issue_marked`
+  (agent-lib.sh), which confirms each such comment through REST (`user.type` `Bot`, the same node id)
+  and fails when REST cannot be read. Cost: one REST read per issue that has a bare-slug comment.
+- Security: the coder's task kept markdown GitHub does not show, so a writer vouched with
+  `agent:ready` for text they never saw. `agent-sanitize-input.sh` now asks GitHub: it renders the body and
+  each writer's comment (`POST /markdown`, gfm, in the repository's context) and keeps only the text a
+  browser shows (new `agent-visible-text.py`), written back as plain markdown-like text with code
+  blocks fenced and a link's URL after its text. Comments, reference definitions, attribute values,
+  link titles and alt text never reach the model; math and diagrams, which the browser draws from a
+  source that can hide text, are replaced by a note. A failed render fails the run, never falls back to
+  the raw text. Three reviews of a hand-written predictor of GitHub's renderer kept finding constructs
+  it let through; their inputs are pinned as tests. Cost: one API call per body and writer's comment.
+  The fixer's task does the same for review text and the PR description, not CI logs: the review and
+  each line comment are rendered apart, under a `--- path:line ---` header the script writes, and the
+  PR title stays as written. A link's URL is kept only when its text shows something; a render
+  without GH_REPO is refused (without the context a diagram comes back as its source). U+FFFD, which
+  the render shows for a control character, is dropped with the other invisible characters. The coder now posts the exact task it was given on the
+  issue, folded and fenced, with an `<!-- agent-task run=R -->` marker the next task skips.
+- Adopters' hooks: `is_agent_bot` no longer accepts the bare slug. sproobo-v6's interim overrides in
+  `hooks/lib.sh` (the `is_agent_bot` redefinition, `sproobo_sweep_lock_labels`, the fixer hold check
+  and `sproobo_snapshot_reveal` with `reveal-hidden.py`) can be deleted with their tests.
+  The tests' render fixtures gain the texts the new cases render (`tests/record-renders.sh`); the
+  existing fixtures are unchanged.
+  Installed repositories need an update to get it.
+
 ## 0.12.7 (2026-12-04)
 
 - Security (GHSA-j624-5qc8-j49j): an agent PR could change `.gitattributes` so that every later

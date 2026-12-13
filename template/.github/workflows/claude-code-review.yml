@@ -75,6 +75,7 @@ jobs:
       ran: ${{ steps.save.conclusion == 'success' }}
       claude_ran: ${{ steps.save.outputs.claude_ran }}
       baseline: ${{ steps.baseline.outputs.id }}
+      head_sha: ${{ steps.reviewed_head.outputs.sha }}
     permissions:
       contents: read
       pull-requests: read
@@ -121,6 +122,24 @@ jobs:
         with:
           ref: ${{ inputs.pr && format('refs/pull/{0}/head', inputs.pr) || '' }}
           fetch-depth: 1
+
+      # THE HEAD UNDER REVIEW, the commit the checkout above put on disk: on a dispatch the PR's
+      # head, on the automatic run the head GitHub merged into refs/pull/N/merge when the event fired.
+      # The post-review job writes it under the review marker, and the merge gate and the fixer count
+      # an Approve or a Request changes only for that exact SHA (agent-state.sh review_head): the
+      # review's own text, or the times of a commit that other branches also hold, cannot say which
+      # head it saw. Read here, before install-gh (the PR's own action) and the model run: a step's
+      # outputs are fixed when it ends.
+      - name: the head under review
+        id: reviewed_head
+        env:
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then sha="$(git rev-parse HEAD)"; else sha="${EVENT_HEAD}"; fi
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not tell which head is under review ('${sha}')"; exit 1; }
+          echo "sha=${sha}" >>"$GITHUB_OUTPUT"
+          echo "reviewing ${sha}"
 
       # A bare self-hosted runner image ships no `gh`. See the action for the full reasoning and the
       # pin; every workflow that needs gh uses it, so the copies cannot drift.
@@ -513,6 +532,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           CLAUDE_RAN: ${{ needs.claude-review.outputs.claude_ran }}
           BASELINE: ${{ needs.claude-review.outputs.baseline }}
+          REVIEWED_SHA: ${{ needs.claude-review.outputs.head_sha }}
           FINAL: ${{ runner.temp }}/verify-pr-review/final.md
           GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -566,6 +586,16 @@ jobs:
             echo "::error title=Review posted nothing::the review's final message carries no line starting with ${REVIEW_MARKER}, so there is nothing to post. The job log of the review is redacted by claude-code-action; likely causes: /verify-pr did not resolve as a slash command, the model ran out of turns, or it ended with something other than the review."
             exit 1
           fi
+          # The head the review job checked out goes on the line under the marker, the only place the
+          # merge gate and the fixer read it from; the same line anywhere in the model's text is dropped.
+          [[ "${REVIEWED_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error title=Review not posted::the review job recorded no head SHA, so nothing could say which head this review saw; nothing was posted."; exit 1; }
+          # Line 1 is the marker exactly: anything the model wrote after it on that line goes below.
+          rest="$(head -n 1 "${body}")"
+          rest="${rest#"${REVIEW_MARKER}"}"
+          { printf '%s\n<!-- verify-pr-head sha=%s -->\n' "${REVIEW_MARKER}" "${REVIEWED_SHA}"
+            if [[ -n "${rest//[[:space:]]/}" ]]; then printf '%s\n' "${rest}"; fi
+            tail -n +2 "${body}"; } | sed '3,$ { /^<!-- verify-pr-head /d; }' >"${body}.sha"
+          mv "${body}.sha" "${body}"
           if [[ "$(wc -c <"${body}" | tr -d ' ')" -gt 60000 ]]; then
             echo "::error title=Review not posted::the review is over 60000 bytes; nothing was posted."
             exit 1
