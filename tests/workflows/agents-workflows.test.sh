@@ -243,6 +243,9 @@ has "fix job checks out the head preflight checked" 'ref: \$\{\{ needs.preflight
 has "fix job checks out without persisting credentials" 'persist-credentials: false' "${fix}"
 has "fix job runs only on preflight's go" "^    if: needs.preflight.outputs.go == 'true'$" "${fix}"
 hasnt "fix job installs no gh" 'install-gh' "${fix_nc}"
+# The router refuses a CI run whose head repository it is not told: a fork's PR from a branch of the
+# same name runs CI on the same commit.
+has "the router is told which repository a CI run's head is in" '^          WR_HEAD_REPO: \$\{\{ github.event.workflow_run.head_repository.full_name \}\}$' "$(job_block "${FX}" route)"
 expect_eq "fix job sets GH_TOKEN nowhere" "$(step_with "${fix_nc}" 'GH_TOKEN')" ""
 # The fix job checked out the PR's head, so the repo's setup actions come from a sparse checkout of
 # MAIN's .github/agents: the toolchain step still has sudo.

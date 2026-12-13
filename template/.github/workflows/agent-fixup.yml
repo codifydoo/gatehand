@@ -102,6 +102,7 @@ jobs:
           WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           WR_ID: ${{ github.event.workflow_run.id }}
           REVIEW_PR: ${{ github.event.pull_request.number }}
           REVIEW_STATE: ${{ github.event.review.state }}

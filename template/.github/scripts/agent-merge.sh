@@ -10,7 +10,9 @@
 #     each by the agent bot or a person with write access: a writer's stop stands until one lifts it;
 #   - every policy.requiredChecks check run, and `agent pr guard`, is `success` on the head SHA,
 #     from GitHub Actions, in its latest run in a check suite of THIS PR's head (head_branch is its
-#     head ref or refs/pull/N/head): a commit that is also another PR's head carries that PR's runs;
+#     head ref or refs/pull/N/head, and for an Actions suite, made by a workflow run of this
+#     repository: a fork's PR from a branch of the same name tags its suite with that name too): a
+#     commit that is also another PR's head carries that PR's runs;
 #   - the newest Claude review (a `<!-- verify-pr-review -->` comment by the review bot or a person
 #     with write access) says Approve, is newer than the head reached this PR (its own check suites
 #     on the head, never another branch's), and, for the review bot's, names the head SHA as the one

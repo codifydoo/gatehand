@@ -238,7 +238,8 @@ git fetch origin main && git push origin origin/main:agent-runner
   `agent:fixing`, `agent:allow-protected`; the latest removal of `agent:hold`, reopen and addition of
   `agent:pr` were each by the bot or a writer; every `requiredChecks` entry and `agent pr guard` passed
   in this PR's own check suites on the head (a commit that is also another PR's head carries that
-  PR's runs, which do not count); the newest review verdict (by `claude[bot]` or a writer) is
+  PR's runs, which do not count, and an Actions suite counts only when a workflow run of this
+  repository made it, so a fork's PR from a branch of the same name lends none); the newest review verdict (by `claude[bot]` or a writer) is
   Approve and newer than the head reached this PR, dated by those same suites, and `claude[bot]`'s
   names the head SHA itself (the review workflow writes the commit it checked out on the line under
   the review marker; a review of an earlier head, or one naming none, is stale); no

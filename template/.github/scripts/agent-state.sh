@@ -1226,13 +1226,21 @@ markdown_verdict() {
 # "id created_at app" lines: those whose head_branch is the PR's head ref, or refs/pull/<pr>/head
 # (GitHub tags a pull_request run either way). A commit can be the head of other branches too (one
 # agent PR fast-forwarded to a commit another pushed), and their suites, their times and their
-# check runs, say nothing about this PR. Exit 1 when the suites cannot be read.
+# check runs, say nothing about this PR. A fork's PR from a branch of the same name, opened on the
+# same commit, gets suites here tagged with that bare name too, and its workflows come from the base
+# branch it picked: an Actions suite counts only when a workflow run of this repository's own head
+# made it (a run names its head repository; a suite does not). Exit 1 when either cannot be read.
 pr_head_suites() {
-  local rows
+  local rows ours
   # The branch is matched here, not pasted into the jq program: a ref name may hold a quote.
   rows="$(gh api --paginate "repos/${GH_REPO}/commits/$1/check-suites?per_page=100" \
     --jq '.check_suites[] | [.id, .created_at, (.app.slug // ""), (.head_branch // "")] | @tsv')" || return 1
-  awk -F '\t' -v a="$3" -v b="refs/pull/$2/head" '$4 != "" && ($4 == a || $4 == b) { print $1 " " $2 " " $3 }' <<<"${rows}"
+  ours="$(gh api --paginate "repos/${GH_REPO}/actions/runs?head_sha=$1&per_page=100" \
+    --jq '.workflow_runs[] | [.check_suite_id, (.head_repository.full_name // "")] | @tsv')" || return 1
+  ours="$(awk -F '\t' -v r="${GH_REPO}" 'tolower($2) == tolower(r) { print $1 }' <<<"${ours}" | tr '\n' ' ')"
+  awk -F '\t' -v a="$3" -v b="refs/pull/$2/head" -v ids="${ours}" '
+    BEGIN { n = split(ids, x, " "); for (i = 1; i <= n; i++) own[x[i]] = 1 }
+    $4 != "" && ($4 == a || $4 == b) && ($3 != "github-actions" || ($1 in own)) { print $1 " " $2 " " $3 }' <<<"${rows}"
 }
 
 # head_pushed_at <sha> [<pr> <head-ref>]: when the commit reached GitHub: the earliest check suite

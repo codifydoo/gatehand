@@ -106,9 +106,12 @@ dispatch_fix() {
   printf '::notice title=agent fixer::#%s: %s fix dispatched (%s)\n' "$1" "$2" "$3"
 }
 
-# route_ci <conclusion> <head-branch> <head-sha> <run-id>
+# route_ci <conclusion> <head-branch> <head-sha> <run-id> <head-repo>: a fork's PR from a branch of
+# the same name, on the same commit, runs CI with this repository's workflows too, from the base it
+# picked: only a run of this repository's own head is the agent PR's.
 route_ci() {
-  local conclusion="$1" branch="$2" sha="$3" run="$4" pr json why bodies
+  local conclusion="$1" branch="$2" sha="$3" run="$4" repo="$5" pr json why bodies
+  if [[ "${repo,,}" != "${GH_REPO,,}" ]]; then echo "CI ${run}: a run of ${repo:-an unnamed repository}'s head, not this repository's"; return 0; fi
   pr="$(gh pr list --state open --label agent:pr --head "${branch}" --limit 5 --json number,headRefOid \
     --jq ".[] | select(.headRefOid == \"${sha}\") | .number" | head -1)" || return 1
   if [[ -z "${pr}" ]]; then echo "CI ${run}: not the head of an open agent PR"; return 0; fi
@@ -216,7 +219,7 @@ route_person_review() {
 }
 
 # cmd_route. Env: EVENT (github.event_name); for workflow_run WR_PATH, WR_CONCLUSION, WR_HEAD_BRANCH,
-# WR_HEAD_SHA, WR_ID; for pull_request_review REVIEW_PR, REVIEW_STATE, REVIEW_USER, REVIEW_ID,
+# WR_HEAD_SHA, WR_HEAD_REPO, WR_ID; for pull_request_review REVIEW_PR, REVIEW_STATE, REVIEW_USER, REVIEW_ID,
 # REVIEW_COMMIT.
 cmd_route() {
   case "${EVENT:-}" in
@@ -224,7 +227,7 @@ cmd_route() {
       # By workflow file (workflow_run.path), not workflow_run.name: that is the run-name, and the
       # review's is "Claude review of PR #N", so a name match never routed a review.
       case "${WR_PATH:-}" in
-        ".github/workflows/$(policy '.ci.workflowFile // "ci.yml"')") route_ci "${WR_CONCLUSION:-}" "${WR_HEAD_BRANCH:-}" "${WR_HEAD_SHA:-}" "${WR_ID:-}" ;;
+        ".github/workflows/$(policy '.ci.workflowFile // "ci.yml"')") route_ci "${WR_CONCLUSION:-}" "${WR_HEAD_BRANCH:-}" "${WR_HEAD_SHA:-}" "${WR_ID:-}" "${WR_HEAD_REPO:-}" ;;
         .github/workflows/claude-code-review.yml) route_reviews ;;
         *) echo "workflow ${WR_PATH:-?}: not routed" ;;
       esac
@@ -338,12 +341,15 @@ fixer_gate() {
 # source_current <pr-json> <kind> <source>: exit 0 when the reason for this run is still about the
 # PR's current head; prints why not otherwise.
 source_current() {
-  local json="$1" kind="$2" src="$3" head run review id rid at who upd f
+  local json="$1" kind="$2" src="$3" head run from review id rid at who upd f
   head="$(jq -r .headRefOid <<<"${json}")"
   case "${kind}:${src}" in
     ci:[0-9]*)
-      run="$(gh api "repos/${GH_REPO}/actions/runs/${src}" --jq '"\(.path) \(.head_sha) \(.conclusion)"')" || { echo "run ${src} unreadable"; return 1; }
-      [[ "${run}" == ".github/workflows/$(policy '.ci.workflowFile // "ci.yml"') ${head} failure" ]] || { echo "run ${src} is not a failed CI run of the head (${run})"; return 1; }
+      run="$(gh api "repos/${GH_REPO}/actions/runs/${src}" --jq '"\(.path) \(.head_sha) \(.conclusion) \(.head_repository.full_name // "")"')" || { echo "run ${src} unreadable"; return 1; }
+      [[ "${run% *}" == ".github/workflows/$(policy '.ci.workflowFile // "ci.yml"') ${head} failure" ]] || { echo "run ${src} is not a failed CI run of the head (${run% *})"; return 1; }
+      # A fork's PR on the same commit and branch name: its run is not this PR's (route_ci).
+      from="${run##* }"
+      [[ "${from,,}" == "${GH_REPO,,}" ]] || { echo "run ${src} ran for ${from:-an unnamed repository}'s head, not this repository's"; return 1; }
       ;;
     review:comment-[0-9]*)
       id="${src#comment-}"

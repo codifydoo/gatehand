@@ -17,6 +17,11 @@
     that a force-push moved off a SHA and a later push brought back is dated by this PR's first
     suite since that force-push. A writer's review carries no SHA and is still dated against the
     push, now this PR's own;
+  - a GitHub Actions suite counts as the PR's only when a workflow run of this repository made it:
+    a fork's PR from a branch with the same name, opened on the same commit, tags its suite with
+    that bare name too, and its workflows come from whichever base branch it targets. The fixer
+    likewise takes a CI run (to route, and again in preflight) only when it ran for this
+    repository's head, so such a fork's failed CI no longer becomes an agent PR's fix task;
   - a review whose marker line carries more text posts with the marker alone on line 1 and the
     rest under the head line, so its head can be read.
   Reviews posted before this version name no head, so they no longer count: once updated, open agent

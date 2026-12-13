@@ -14,7 +14,8 @@
 #      stop; stop_blockers refuses a kind it does not know. A named dispatch skips the rest.
 #   (1b) The gate refuses a run on the default branch, and one whose runner-ref workflow is stale.
 #   (1c) head_pushed_at with a PR reads only that PR's check suites (head_branch its head ref or
-#      refs/pull/N/head) and is undated (3) before one exists; review_head reads the reviewed SHA
+#      refs/pull/N/head; an Actions suite only when a workflow run of this repository made it, never
+#      a fork's PR's from a branch of the same name) and is undated (3) before one exists; review_head reads the reviewed SHA
 #      only from the line under the marker; request_review takes no review of another head, or of
 #      none named, as the answer to a request.
 #   (2d) Only `<slug>[bot]` and `app/<slug>` are the bot. gh spells a Bot's comment author as the bare
@@ -851,6 +852,8 @@ pushed_case() { # pushed_case <graphql-json|FAIL> [own-suites-json]
   stub_gh_reset_rules
   stub_gh_json 'api repos/o/r/commits/*/check-suites*' '{"check_suites":[{"created_at":"2026-11-05T10:05:00Z"},{"created_at":"2026-11-05T10:00:00Z"}]}'
   stub_gh_json 'api --paginate repos/o/r/commits/*/check-suites*' "{\"check_suites\":[{\"id\":3,\"head_branch\":\"fix/agent-other\",\"created_at\":\"2026-11-05T09:00:00Z\"}${own}]}"
+  local runs='{"workflow_runs":[{"check_suite_id":1,"head_repository":{"full_name":"o/r"}},{"check_suite_id":2,"head_repository":{"full_name":"o/r"}},{"check_suite_id":3,"head_repository":{"full_name":"o/r"}}]}'
+  stub_gh_json 'api --paginate repos/o/r/actions/runs?head_sha=*' "${RUNS:-${runs}}"
   if [[ "$1" == FAIL ]]; then stub_gh_on 'api graphql *' '' 1 'gh: HTTP 502'; else stub_gh_json 'api graphql *' "$1"; fi
 }
 fp() { jq -cn --arg t "$1" --arg o "$2" '{data: {repository: {pullRequest: {timelineItems: {nodes: [{createdAt: $t, afterCommit: {oid: $o}}]}}}}}'; }
@@ -887,6 +890,23 @@ stub_gh_on 'api --paginate repos/o/r/commits/*/check-suites*' '' 1 'gh: HTTP 502
 head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
 expect "head_pushed_at: unreadable suites fail (1)" "$?" 1
 if head_pushed_at "${SHA}" 44 >/dev/null 2>&1; then t_fail "head_pushed_at: a PR without its head ref was dated"; else t_pass "head_pushed_at: a PR without its head ref is not dated"; fi
+# pr_head_suites: an Actions suite is the PR's only when a workflow run of this repository made it.
+# A fork's PR from a branch named like #44's, on the same commit, tags its suite with the bare name.
+export RUNS='{"workflow_runs":[{"check_suite_id":1,"head_repository":{"full_name":"o/r"}},{"check_suite_id":4,"head_repository":{"full_name":"fork/r"}}]}'
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" \
+  ',{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z","app":{"slug":"github-actions"}},{"id":4,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:30:00Z","app":{"slug":"github-actions"}},{"id":5,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:40:00Z","app":{"slug":"github-actions"}},{"id":6,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:50:00Z","app":{"slug":"cursor"}}'
+expect "pr_head_suites: a fork's run's suite and a run-less Actions suite are not the PR's; another app's is" \
+  "$(pr_head_suites "${SHA}" 44 fix/agent-x)" $'1 2026-11-05T10:05:00Z github-actions\n6 2026-11-05T09:50:00Z cursor'
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)" \
+  ',{"id":4,"head_branch":"fix/agent-x","created_at":"2026-11-05T09:30:00Z","app":{"slug":"github-actions"}}'
+head_pushed_at "${SHA}" 44 fix/agent-x >/dev/null 2>&1
+expect "head_pushed_at: a fork's suite alone leaves the head undated (3)" "$?" 3
+unset RUNS
+pushed_case "$(fp 2026-11-05T08:00:00Z dddddddddddddddddddddddddddddddddddddddd)"
+stub_gh_reset_rules
+stub_gh_json 'api --paginate repos/o/r/commits/*/check-suites*' '{"check_suites":[{"id":1,"head_branch":"fix/agent-x","created_at":"2026-11-05T10:05:00Z"}]}'
+stub_gh_on 'api --paginate repos/o/r/actions/runs?head_sha=*' '' 1 'gh: HTTP 502'
+if pr_head_suites "${SHA}" 44 fix/agent-x >/dev/null 2>&1; then t_fail "pr_head_suites: unreadable runs read as fine"; else t_pass "pr_head_suites: unreadable runs fail"; fi
 # review_head: the line the post-review job writes under the marker, and only there.
 rh() { printf '%s' "$1" >"${TMP}/rh.md"; review_head "${TMP}/rh.md"; }
 expect "review_head: the SHA under the marker" "$(rh $'<!-- verify-pr-review -->\n<!-- verify-pr-head sha='"${SHA}"$' -->\n\n### Verdict\nApprove')" "${SHA}"

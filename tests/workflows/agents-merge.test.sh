@@ -16,7 +16,9 @@
 #     or one naming no head, is stale);
 #   - the checks and the head's push time come from THIS PR's check suites on the head (head_branch
 #     its head ref or refs/pull/N/head): another PR whose head is the same commit (#44 fast-forwarded
-#     to a commit another agent PR pushed earlier) lends neither its runs nor its earlier push time;
+#     to a commit another agent PR pushed earlier) lends neither its runs nor its earlier push time,
+#     and an Actions suite counts only when a workflow run of this repository made it (a fork's PR
+#     from a branch of the same name tags its suite with that name too);
 #   - no protected path and no policy.humanPaths path;
 #   - the head contains main's current tip, read live, so a second PR in one run is behind once the
 #     first has merged; except a head the gate's own update made, which merges behind main (one
@@ -90,6 +92,14 @@ suites() {
     {check_suites: ((if env.NO_SUITE == "1" then [] else [{id: (5000 + $n), head_branch: $b, created_at: $t, app: {slug: "github-actions"}}] end)
       + [{id: 7777, head_branch: "fix/agent-other", created_at: $o, app: {slug: "github-actions"}}])}'
 }
+# suite_runs <pr>: the workflow runs that made those suites, each naming its head repository: o/r,
+# except this PR's when SUITE_REPO says another (a fork's PR from a branch of the same name), or
+# "none" for no run at all.
+suite_runs() {
+  jq -cn --argjson n "$1" --arg r "${SUITE_REPO:-o/r}" '
+    {workflow_runs: ((if $r == "none" then [] else [{check_suite_id: (5000 + $n), head_repository: {full_name: $r}}] end)
+      + [{check_suite_id: 7777, head_repository: {full_name: "o/r"}}])}'
+}
 # review_text <head>: the review as the post-review job leaves a claude[bot] one: the head its job
 # checked out (REVIEW_SHA, default <head>; "none" for no line) on the line under the marker.
 review_text() {
@@ -121,6 +131,8 @@ stub_pr() {
   stub_gh_json "api --paginate repos/o/r/commits/${head}/check-runs?per_page=100&filter=all *" "$(checks $((5000 + pr)))"
   if [[ -n "${SUITES_FAIL:-}" ]]; then stub_gh_on "api --paginate repos/o/r/commits/${head}/check-suites*" '' 1 'gh: HTTP 502'; fi
   stub_gh_json "api --paginate repos/o/r/commits/${head}/check-suites*" "$(suites "${pr}")"
+  if [[ -n "${RUNS_FAIL:-}" ]]; then stub_gh_on "api --paginate repos/o/r/actions/runs?head_sha=${head}&*" '' 1 'gh: HTTP 502'; fi
+  stub_gh_json "api --paginate repos/o/r/actions/runs?head_sha=${head}&*" "$(suite_runs "${pr}")"
   stub_gh_json "api --paginate repos/o/r/pulls/${pr}/files*" "$(jq -cn --arg f "${FILES:-cli/table.go}" --arg p "${RENAMED_FROM:-}" \
     '$f | split(",") | map({filename: .}) | if $p == "" then . else .[0].previous_filename = $p end')"
   if [[ -n "${COMPARE_FAIL:-}" ]]; then stub_gh_on "api repos/o/r/compare/main...${head} *" '' 1 'gh: HTTP 502'; fi
@@ -213,6 +225,14 @@ not_merged "the head is dated by this PR's own suite, not the earlier one of the
 not_merged "the other PR's guard and CI on the shared head are not this PR's" "check 'agent pr guard' is missing" OTHER_PR_CHECKS=1
 not_merged "a failed run in the other PR's suite does not block, a missing one here does" "check 'lint' is missing" CHECKS_DROP=lint CHECK_OTHER_PR='{"id":2000,"name":"lint","status":"completed","conclusion":"success","app":{"slug":"github-actions"}}'
 not_merged "check suites that cannot be read" "check runs unreadable" SUITES_FAIL=1
+# A fork's PR from a branch named like #44's, opened on the same commit: its suite carries the bare
+# name too, and only its workflow run says it ran for the fork. Its checks and its time are not #44's.
+not_merged "a fork's suite with the PR's branch name: its guard is not this PR's" "check 'agent pr guard' is missing" SUITE_REPO=fork/r
+not_merged "a fork's suite with the PR's branch name does not date the head" "no check suite of this PR is on the head yet" SUITE_REPO=fork/r
+not_merged "an Actions suite no run of this repository made is not this PR's" "check 'agent pr guard' is missing" SUITE_REPO=none
+not_merged "workflow runs that cannot be read" "check runs unreadable" RUNS_FAIL=1
+( export SUITE_REPO=O/R; green )
+if merged; then t_pass "the run's repository is matched without case"; else t_fail "an O/R run was not this repository's: $(cat "${TMP}/run.out")"; fi
 # A writer's Approve names no head: a person force-pushed the branch away (10:20) after its first
 # suite, the writer approved that, and a push brought the old head back with no suite yet.
 not_merged "a writer's Approve before the head came back after a force-push away" "no check suite of this PR is on the head yet" \
